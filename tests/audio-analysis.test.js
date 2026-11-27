@@ -24,7 +24,15 @@ function callWithSegments(segments, options) {
       if (options.cached) callback(null, options.cached);
       else callback(new Error('cache miss'));
     },
-    request: function (url, requestOptions, callback) { count('upstream'); callback(null, 200, { segments: segments }); },
+    request: function (url, requestOptions, callback) {
+      count('upstream');
+      if (options.requestResponses && options.requestResponses.length > 0) {
+        var response = options.requestResponses.shift();
+        callback(null, response[0], response[1]);
+      } else {
+        callback(null, 200, { segments: segments });
+      }
+    },
     kvSet: function (key, value, ttl, callback) { callback(null); }
   };
   Object.keys(replacements).forEach(function (key) {
@@ -95,6 +103,55 @@ test('analysis requests are rate limited before session, cache, and Spotify work
   assert.strictEqual(counters.cache || 0, 0);
   assert.strictEqual(counters.token || 0, 0);
   assert.strictEqual(counters.upstream || 0, 0);
+});
+
+test('audio-analysis 403 falls back to synthesized segments from audio-features', function () {
+  var counters = {};
+  var syntheticFeatures = {
+    duration_ms: 210000,
+    tempo: 120,
+    key: 0,
+    mode: 1,
+    time_signature: 4,
+    energy: 0.8,
+    loudness: -8,
+    danceability: 0.7,
+    acousticness: 0.3,
+    instrumentalness: 0.1
+  };
+  // First request to audio-analysis returns 403, second to audio-features returns 200
+  var res = callWithSegments([], {
+    counters: counters,
+    requestResponses: [
+      [403, {}],
+      [200, syntheticFeatures]
+    ]
+  });
+  assert.strictEqual(res.statusCode, 200, 'Should return 200 with synthesized data on 403');
+  var payload = helpers.resBody(res);
+  assert.ok(Array.isArray(payload.segments), 'Should have segments array');
+  assert.ok(payload.segments.length > 0, 'Should have at least one segment');
+  assert.strictEqual(typeof payload.segments[0].start, 'number', 'Segment should have start');
+  assert.strictEqual(typeof payload.segments[0].duration, 'number', 'Segment should have duration');
+  assert.strictEqual(typeof payload.segments[0].loudness_max, 'number', 'Segment should have loudness_max');
+  assert.strictEqual(Array.isArray(payload.segments[0].pitches), true, 'Segment should have pitches array');
+  assert.strictEqual(Array.isArray(payload.segments[0].timbre), true, 'Segment should have timbre array');
+  assert.strictEqual(payload.segments[0].pitches.length, 12, 'Pitches should be 12 bins');
+  assert.strictEqual(payload.segments[0].timbre.length, 12, 'Timbre should be 12 bins');
+  assert.strictEqual(counters.token, 1, 'Should exchange token once');
+  assert.strictEqual(counters.upstream, 2, 'Should call Spotify twice (analysis + features)');
+});
+
+test('audio-analysis 403 with no audio-features fallback still returns 403', function () {
+  var counters = {};
+  var res = callWithSegments([], {
+    counters: counters,
+    requestResponses: [
+      [403, {}],
+      [500, null]  // audio-features fails
+    ]
+  });
+  assert.strictEqual(res.statusCode, 403, 'Should propagate 403 if audio-features also fails');
 });
 
 test('analysis 403 displays the provider reason and keeps the visual fallback available', function () {
