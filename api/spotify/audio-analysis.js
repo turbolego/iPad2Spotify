@@ -229,8 +229,10 @@ module.exports = function(req, res) {
           if (apiErr) return lib.json(res, 502, { error: 'Spotify Audio Analysis fetch failed.' });
           if (status === 403) {
             // Free accounts get 403 for audio-analysis; fall back to audio-features (free for all)
-            // and synthesize beat-locked segments from tempo, energy, loudness, key.
+            // Also handles tracks without audio analysis available
+            console.log('Audio-analysis 403 for track', trackId, '- trying audio-features fallback');
             lib.request('https://api.spotify.com/v1/audio-features/' + trackId, { headers: { Authorization: 'Bearer ' + token.access_token } }, function(featuresErr, featuresStatus, features) {
+              console.log('Audio-features response for track', trackId, '- status:', featuresStatus, '- features:', featuresErr ? 'error' : (!features ? 'null' : 'has data'));
               if (featuresErr || featuresStatus !== 200 || !features) {
                 return lib.json(res, status, data || { error: 'Spotify request failed.' });
               }
