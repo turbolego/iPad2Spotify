@@ -240,7 +240,7 @@ module.exports = function(req, res) {
               var cacheKeySynt = 'analyze-synth:' + crypto.createHash('md5').update('spotify-analysis-' + trackId).digest('hex');
               lib.kvSet(cacheKeySynt, synthesized, 86400, function(saveErr) {
                 if (saveErr) console.log('Synthesized analysis cache save failed:', saveErr.message);
-                res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400');
+                res.setHeader('Cache-Control', 'no-cache, no-store, max-age=0');
                 lib.json(res, 200, synthesized);
               });
             });
