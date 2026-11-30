@@ -10,9 +10,9 @@
  */
 (function (root, factory) {
   'use strict';
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.WinampMode = factory();
-}(typeof self !== 'undefined' ? self : this, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./public/js/visual-plan'));
+  else root.WinampMode = factory(root.VisualPlan);
+}(typeof self !== 'undefined' ? self : this, function (VisualPlan) {
   'use strict';
 
   // VISCOLOR.TXT of the base skin: 0 background, 1 grid dots, 2-17 analyzer (top -> bottom),
@@ -68,23 +68,8 @@
 
   // ---------------------------------------------------------------- pure helpers (unit tested)
 
-  var imul = Math.imul || function (a, b) {
-    var ah = (a >>> 16) & 0xffff, al = a & 0xffff, bh = (b >>> 16) & 0xffff, bl = b & 0xffff;
-    return ((al * bl) + (((ah * bl + al * bh) << 16) >>> 0) | 0);
-  };
+  var hashString = VisualPlan.hashString, hash2 = VisualPlan.hash2;
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
-  function hashString(str) {
-    var h = 2166136261;
-    str = String(str || '');
-    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = imul(h, 16777619); }
-    return h >>> 0;
-  }
-  // Deterministic [0, 1) value for an integer pair.
-  function hash2(a, b) {
-    var h = imul((a | 0) ^ imul((b | 0) + 0x9e3779b9, 0x85ebca6b), 0xc2b2ae35);
-    h ^= h >>> 15; h = imul(h, 0x27d4eb2d); h ^= h >>> 13;
-    return (h >>> 0) / 4294967296;
-  }
   // Smooth 1D value noise in [0, 1).
   function noise(seed, x) {
     var i = Math.floor(x), f = x - i, a = hash2(seed, i), b = hash2(seed, i + 1), u = f * f * (3 - 2 * f);
@@ -169,8 +154,15 @@
     var snare = (inBar === 1 || inBar === 3) ? Math.exp(-ph * 9) : 0;
     var half = beat * 2, hph = half - Math.floor(half);
     var hat = Math.exp(-hph * 14) * (0.5 + 0.5 * hash2(seed, 200 + Math.floor(half) % 32));
+    var plan = profile.visualPlan, section = plan ? VisualPlan.sample(plan, t * 1000) : null;
+    if (plan) {
+      kick = plan.patterns.kick[bi % 16] * Math.exp(-ph * 7);
+      snare = plan.patterns.snare[bi % 16] * Math.exp(-ph * 9);
+      hat = plan.patterns.hat[Math.floor(half) % 32] * Math.exp(-hph * 14);
+    }
     var fadeIn = clamp(t / 3, 0, 1), fadeOut = durationSec > 0 ? clamp((durationSec - t) / 4, 0, 1) : 1;
     var env = (0.55 + 0.45 * noise(seed + 3, beat / 32)) * fadeIn * fadeOut * profile.energy;
+    if (section) env *= section.intensity;
     var melody = 0.15 + 0.6 * noise(seed + 5, beat / 2), tone = 0.6 + 0.4 * noise(seed + 13, beat);
     if (profile.key !== null) melody = 0.15 + 0.6 * ((melody + profile.key / 12) % 1);
     for (var i = 0; i < n; i++) {
@@ -180,6 +172,12 @@
       var mid = snare * 0.55 * Math.exp(-((f - 0.45) / 0.18) * ((f - 0.45) / 0.18));
       var high = hat * profile.bright * f * f * 0.8;
       var partial = 0.45 * tone * Math.exp(-((f - melody) / 0.06) * ((f - melody) / 0.06));
+      if (plan) {
+        low *= section.bass;
+        high *= section.bright;
+        var tonalWeight = plan.chroma[Math.min(35, Math.floor(f * 36)) % 12];
+        partial = partial * (0.35 + tonalWeight * 0.9) + 0.12 * tonalWeight * profile.bright * tone;
+      }
       var v = env * (base * 0.55 + low + mid + high + partial) * Math.pow(10, eqGainDb(eq, f) / 20);
       out[i] = clamp(v, 0, 1);
     }
@@ -486,7 +484,7 @@
     var settings = loadSettings(storage);
     var state = fromSpotify(null, Date.now()), profile = trackProfile(''), history = [];
     var featureCache = {}, featureOrder = [], pendingFeatures = {}, featureGeneration = 0;
-    var featureReason = '';
+    var featureReason = '', fallbackPlan = null;
     var manualBpm = null;
     var featureMessage = 'Generated visuals';
     var active = false, loopHandle = null, loopIsFrame = false, frame = 0;
@@ -751,12 +749,16 @@
       if (manualBpm !== null) {
         profile.bpm = manualBpm;
         featureMessage = 'Manual ' + profile.bpm.toFixed(1) + ' BPM - generated bands';
+        if (profile.source === 'generated' && featureReason) featureMessage += ' - ' + featureReason;
       }
+      profile.visualPlan = data && data.visual_plan || fallbackPlan;
+      if (profile.visualPlan) featureMessage += ' (server plan)';
       if (milk) milk.loadPreset(PRESET_NAMES[profile.preset]);
       renderStatus();
     }
     function useFeatures(trackId, data) {
       if (state.trackId !== trackId || state.isrc !== data.isrc) return;
+      if (data.visual_plan && data.visual_plan.duration_ms !== state.durationMs) return;
       featureReason = '';
       refreshProfile();
     }
@@ -767,7 +769,7 @@
         refreshProfile();
         return;
       }
-      var isrc = state.isrc, lookupKey = trackId + '|' + isrc;
+      var isrc = state.isrc, duration = state.durationMs, lookupKey = trackId + '|' + isrc + '|' + duration;
       if (pendingFeatures[lookupKey]) return;
       pendingFeatures[lookupKey] = true;
       var generation = featureGeneration;
@@ -777,22 +779,31 @@
         finished = true;
         if (generation !== featureGeneration) return;
         delete pendingFeatures[lookupKey];
-        if (state.trackId === trackId && state.isrc !== isrc) return;
-        if (data && data.type === 'track_profile' && (data.source === 'acousticbrainz' || data.source === 'reccobeats') &&
+        if (state.trackId === trackId && (state.isrc !== isrc || state.durationMs !== duration)) return;
+        if (data && data.visual_plan !== undefined) {
+          var expectedBpm = data.type === 'track_profile' && data.features ? data.features.bpm : trackProfile(trackId).bpm;
+          if (!VisualPlan.valid(data.visual_plan, trackId, duration) || data.visual_plan.bpm !== expectedBpm) {
+            data = null;
+            error = 'invalid server visualization plan';
+          }
+        }
+        if (!error && data && data.type === 'track_profile' && (data.source === 'acousticbrainz' || data.source === 'reccobeats') &&
             data.track_id === trackId && data.isrc === isrc && trackProfile(trackId, data.features, data.source).source === data.source) {
           var previous = featureOrder.indexOf(trackId);
           if (previous >= 0) featureOrder.splice(previous, 1);
           if (featureOrder.length >= 20) delete featureCache[featureOrder.shift()];
           featureCache[trackId] = data;
           featureOrder.push(trackId);
+          fallbackPlan = null;
           useFeatures(trackId, data);
         } else if (state.trackId === trackId) {
+          fallbackPlan = data && typeof data.error === 'string' && data.visual_plan || null;
           featureReason = error || 'invalid song features';
           refreshProfile();
         }
       }
       xhr.open('GET', '/api/vis-map?track_id=' + encodeURIComponent(trackId) + '&isrc=' + encodeURIComponent(isrc) +
-        '&duration_ms=' + encodeURIComponent(state.durationMs), true);
+        '&duration_ms=' + encodeURIComponent(duration), true);
       xhr.timeout = 30000;
       xhr.onload = function() {
         if (finished || generation !== featureGeneration) return;
@@ -801,7 +812,7 @@
         catch (e) { finish(null, 'invalid song-feature response'); return; }
         if (xhr.status === 200) finish(data);
         else {
-          finish(null, data && typeof data.error === 'string' ? data.error : 'song features unavailable (HTTP ' + xhr.status + ')');
+          finish(data, data && typeof data.error === 'string' ? data.error : 'song features unavailable (HTTP ' + xhr.status + ')');
           if (!retried && (xhr.status === 429 || xhr.status === 503)) {
             var retryAfter = xhr.getResponseHeader && xhr.getResponseHeader('Retry-After');
             var wait = Number(retryAfter);
@@ -809,7 +820,7 @@
             var delay = isFinite(wait) ? Math.max(2100, wait * 1000) : 2100;
             if (delay > 2147483647) return;
             win.setTimeout(function () {
-              if (active && generation === featureGeneration && state.trackId === trackId && state.isrc === isrc) fetchVisMap(trackId, true);
+              if (active && generation === featureGeneration && state.trackId === trackId && state.isrc === isrc && state.durationMs === duration) fetchVisMap(trackId, true);
             }, delay);
           }
         }
@@ -820,15 +831,17 @@
     }
     function setState(next) {
       if (next.trackId !== state.trackId) manualBpm = null;
-      var changed = next.trackId !== state.trackId || next.isrc !== state.isrc;
+      var changed = next.trackId !== state.trackId || next.isrc !== state.isrc || next.durationMs !== state.durationMs;
       state = next;
+      if (changed) fallbackPlan = null;
       if (changed && !next.trackId) {
         featureGeneration++;
         featureCache = {}; featureOrder = []; pendingFeatures = {};
         profile = trackProfile('');
       }
       if (changed && next.trackId) {
-        if (featureCache[next.trackId] && featureCache[next.trackId].isrc !== next.isrc) delete featureCache[next.trackId];
+        var cached = featureCache[next.trackId];
+        if (cached && (cached.isrc !== next.isrc || (cached.visual_plan && cached.visual_plan.duration_ms !== next.durationMs))) delete featureCache[next.trackId];
         featureReason = 'loading free song features';
         refreshProfile();
         for (var k = 0; k < VIS_BARS; k++) peaks[k] = 0;

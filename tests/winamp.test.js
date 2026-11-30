@@ -4,6 +4,8 @@ const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
 const W = require('../winamp.js');
+const OldMilk = require('../vendor/oldmilk/oldmilk.js');
+const VisualPlan = require('../public/js/visual-plan');
 
 const root = path.join(__dirname, '..');
 const ISRC = 'USATO1400522';
@@ -84,10 +86,93 @@ test('invalid provider tempo keeps the generated track profile', () => {
   });
 });
 
+test('OldMilk Canvas 2D safely renders strong peaks and visibly brightens for every preset', () => {
+  const levels = new Array(48).fill(0.03);
+  function draw(preset, bands, time = 61) {
+    const output = [], stack = [];
+    const ctx = {
+      globalAlpha: 1,
+      save() { stack.push(this.globalAlpha); },
+      restore() { this.globalAlpha = stack.pop(); },
+      translate() {}, scale() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      arc(x, y, radius) { assert.ok(radius >= 0, 'Canvas 2D cannot draw a negative radius'); },
+      stroke() { output.push(this.globalAlpha); },
+      fill() { output.push(this.globalAlpha); },
+      fillRect() { if (!this.fillStyle.startsWith('rgba(0,0,0,')) output.push(this.globalAlpha); }
+    };
+    const canvas = { getContext: type => type === '2d' ? ctx : null };
+    const visual = OldMilk.createVisualizer(canvas, { width: 128, height: 128 });
+    visual.loadPreset(preset);
+    visual.setBands(bands);
+    visual.render(time);
+    assert.strictEqual(ctx.globalAlpha, 1, 'rendering must restore the canvas state');
+    return output.reduce((sum, alpha) => sum + alpha, 0) / output.length;
+  }
+  const beat = levels.slice();
+  for (let i = 0; i < 9; i++) beat[i] = 0.3;
+  Object.keys(OldMilk.PRESETS).forEach(preset => {
+    assert.ok(draw(preset, beat) > draw(preset, levels) * 1.15, preset + ' must respond to low-frequency beats, not only time');
+  });
+  draw('Prismatic Hourglass Tunnel', new Array(48).fill(1), Math.PI * 1.5 / (0.9 * 1.4));
+});
+
 function freeProfile(trackId, bpm, extras) {
   return { type: 'track_profile', source: 'acousticbrainz', isrc: ISRC, track_id: trackId,
     synthetic_bands: true, features: Object.assign({ bpm: bpm }, extras) };
 }
+
+test('server plans stay compact and deterministic from tiny to day-long tracks', () => {
+  for (const duration of [1, 200000, 86400000]) {
+    for (const bpm of [20, 137, 300]) {
+      const plan = VisualPlan.create('abc123', duration, { bpm, energy: 0.8, danceability: 0.7 });
+      assert.ok(VisualPlan.valid(plan, 'abc123', duration));
+      assert.ok(Buffer.byteLength(JSON.stringify(plan)) < 12000);
+      assert.deepStrictEqual(plan, VisualPlan.create('abc123', duration, { bpm, energy: 0.8, danceability: 0.7 }));
+      assert.ok(plan.sections.length <= 65);
+      assert.strictEqual(plan.sections.at(-1).at_ms, duration);
+    }
+  }
+  const quiet = VisualPlan.create('abc123', 200000, { bpm: 120, danceability: 0, key: 0, mode: 1 });
+  const dance = VisualPlan.create('abc123', 200000, { bpm: 120, danceability: 1, key: 2, mode: 1 });
+  assert.ok(dance.patterns.kick.filter(Boolean).length > quiet.patterns.kick.filter(Boolean).length);
+  assert.deepStrictEqual(dance.chroma, quiet.chroma.slice(-2).concat(quiet.chroma.slice(0, -2)));
+  assert.notDeepStrictEqual(quiet, VisualPlan.create('other', 200000, { bpm: 120 }));
+});
+
+test('plan interpolation supports seeking and rejects unsafe or mismatched timelines', () => {
+  const plan = VisualPlan.create('abc123', 200000, { bpm: 120 });
+  const section = plan.sections[1], sample = VisualPlan.sample(plan, section.at_ms);
+  assert.deepStrictEqual(sample, { intensity: section.intensity, bass: section.bass, bright: section.bright });
+  assert.deepStrictEqual(VisualPlan.sample(plan, -100), VisualPlan.sample(plan, 0));
+  assert.deepStrictEqual(VisualPlan.sample(plan, 300000), VisualPlan.sample(plan, 200000));
+  assert.ok(!VisualPlan.valid(plan, 'other', 200000));
+  assert.ok(!VisualPlan.valid(plan, 'abc123', 200001));
+  for (const corrupt of [
+    p => { p.version = 2; }, p => { p.sections[1].at_ms = 0; },
+    p => { p.patterns.kick.pop(); }, p => { p.chroma[0] = null; }
+  ]) {
+    const invalid = JSON.parse(JSON.stringify(plan));
+    corrupt(invalid);
+    assert.ok(!VisualPlan.valid(invalid, 'abc123', 200000));
+  }
+});
+
+test('server drum patterns and envelopes materially change bands without breaking EQ or seek determinism', () => {
+  const features = { bpm: 120, energy: 0.8, loudness: 0.9 };
+  const profile = W.trackProfile('abc123', features, 'reccobeats');
+  profile.visualPlan = VisualPlan.create('abc123', 200000, features);
+  const peak = W.spectrum(profile, 4, 200, flatEq(), new Array(48));
+  const quiet = JSON.parse(JSON.stringify(profile));
+  quiet.visualPlan.patterns.kick.fill(0);
+  const noKick = W.spectrum(quiet, 4, 200, flatEq(), new Array(48));
+  assert.ok(peak[0] - noKick[0] > 0.15, 'server kick data must reach the low-frequency bands');
+  assert.deepStrictEqual(peak, W.spectrum(profile, 4, 200, flatEq(), new Array(48)));
+  const silent = JSON.parse(JSON.stringify(profile));
+  silent.visualPlan.sections.forEach(s => { s.intensity = 0; });
+  assert.ok(W.spectrum(silent, 4, 200, flatEq(), new Array(48)).every(v => v === 0));
+  assert.ok(W.spectrum(profile, 200, 200, flatEq(), new Array(48)).every(v => v === 0));
+  assert.ok(peak.every(v => Number.isFinite(v) && v >= 0 && v <= 1));
+});
 
 function featureVisualizer(options) {
   options = options || {};
@@ -189,6 +274,49 @@ test('ReccoBeats features drive OldMilk and manual BPM survives a primary-provid
   pending.action('visual-tempo-auto');
   assert.match(pending.status(), /ReccoBeats 90\.5 BPM/);
   pending.mode.hide();
+});
+
+test('OldMilk consumes server plans across errors, retries and temporary manual tempo', () => {
+  const h = featureVisualizer({ promptValue: '95' });
+  h.mode.update(track()); h.mode.show(); h.action('visual-tempo');
+  h.respond(0, 503, { error: 'Provider busy', visual_plan: VisualPlan.create('abc123', 200000) });
+  assert.match(h.status(), /Manual 95\.0 BPM.*Provider busy.*server plan/);
+  assert.ok(h.retry());
+  const data = freeProfile('abc123', 140, { loudness: 0.8, key: 7 });
+  data.visual_plan = VisualPlan.create('abc123', 200000, data.features);
+  h.respond(1, 200, data);
+  h.initMilk(); h.frame(); h.frame();
+  const profile = W.trackProfile('abc123', data.features);
+  profile.bpm = 95; profile.visualPlan = data.visual_plan;
+  assert.deepStrictEqual(h.rendered[0].bands, W.spectrum(profile, h.rendered[0].time, 200, flatEq(), new Array(48)));
+  h.action('visual-tempo-auto');
+  assert.match(h.status(), /AcousticBrainz 140\.0 BPM.*server plan/);
+  h.mode.hide();
+  const unavailable = featureVisualizer();
+  unavailable.mode.update(track()); unavailable.mode.show();
+  unavailable.respond(0, 404, { error: 'No provider coverage', visual_plan: VisualPlan.create('abc123', 200000) });
+  assert.match(unavailable.status(), /Generated visuals.*No provider coverage.*server plan/);
+  unavailable.mode.hide();
+});
+
+test('invalid server plans and late plans for a changed duration never reach OldMilk', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  const data = freeProfile('abc123', 140);
+  data.visual_plan = VisualPlan.create('other', 200000, data.features);
+  h.respond(0, 200, data);
+  assert.match(h.status(), /invalid server visualization plan/);
+  const changed = track(); changed.item.duration_ms = 210000;
+  h.mode.update(changed);
+  data.visual_plan = VisualPlan.create('abc123', 200000, data.features);
+  h.respond(1, 200, data);
+  assert.match(h.status(), /invalid server visualization plan/);
+  const late = featureVisualizer();
+  late.mode.update(track()); late.mode.show();
+  late.mode.update(changed);
+  late.respond(0, 200, data);
+  assert.doesNotMatch(late.status(), /server plan/);
+  h.mode.hide(); late.mode.hide();
 });
 
 test('late song-feature responses cannot replace the current song or survive a cleared session', () => {
@@ -423,7 +551,7 @@ test('every skin image referenced by winamp.css exists', () => {
 });
 
 test('front-end scripts stay ES5 for iOS 9 Safari', () => {
-  ['winamp.js', 'app.js', 'vendor/oldmilk/oldmilk.js', 'public/js/audio-analysis-engine.js', 'public/js/winamp-vis-renderer.js'].forEach((file) => {
+  ['winamp.js', 'app.js', 'vendor/oldmilk/oldmilk.js', 'public/js/visual-plan.js', 'public/js/audio-analysis-engine.js', 'public/js/winamp-vis-renderer.js'].forEach((file) => {
     const src = fs.readFileSync(path.join(root, file), 'utf8');
     assert.doesNotMatch(src, /(^|[^.\w])(let|const|class)\s/m, file);
     assert.doesNotMatch(src, /=>|`/, file);

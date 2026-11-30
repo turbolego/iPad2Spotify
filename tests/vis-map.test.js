@@ -4,6 +4,7 @@ var helpers = require('./helpers');
 var lib = require('../api/_lib');
 var kv = require('../api/_kv');
 var visMap = require('../api/vis-map');
+var visualPlan = require('../public/js/visual-plan');
 
 var ISRC = 'USATO1400522';
 var MBID = '82cdbc5f-f35b-4792-9a6c-f53c4914990b';
@@ -87,12 +88,14 @@ test('free song features map ISRC through MusicBrainz to the compact AcousticBra
       'User-Agent': 'iPad2Spotify/1.0 (https://github.com/turbolego/iPad2Spotify)', Accept: 'application/json'
     });
   });
+  assert.ok(visualPlan.valid(body.visual_plan, 'abc123', 200000));
+  delete body.visual_plan;
   assert.deepStrictEqual(body, {
     type: 'track_profile', track_id: 'abc123', isrc: ISRC, source: 'acousticbrainz',
     mbid: MBID, synthetic_bands: true, fallback_reason: 'No ReccoBeats track match.',
     features: { bpm: 140, loudness: 0.8, danceability: 0.5, onset_rate: 4, key: 10, mode: 0 }
   });
-  assert.ok(Buffer.byteLength(res.body) < 1000);
+  assert.ok(Buffer.byteLength(res.body) < 12000);
   assert.strictEqual(body.frames, undefined);
   assert.strictEqual(res.headers['Cache-Control'], 'no-store');
   assert.strictEqual(counters.ttl, 604800);
@@ -106,7 +109,10 @@ test('ReccoBeats is first and maps exact Spotify identity to normalized features
     'https://api.reccobeats.com/v1/track?ids=abc123',
     'https://api.reccobeats.com/v1/track/' + RECCO_ID + '/audio-features'
   ]);
-  assert.deepStrictEqual(helpers.resBody(res), {
+  var body = helpers.resBody(res);
+  assert.ok(visualPlan.valid(body.visual_plan, 'abc123', 200000));
+  delete body.visual_plan;
+  assert.deepStrictEqual(body, {
     type: 'track_profile', track_id: 'abc123', isrc: ISRC, source: 'reccobeats', recco_id: RECCO_ID,
     synthetic_bands: true, features: { bpm: 90.495, energy: 0.0304, danceability: 0.355, loudness: (-20.479 + 60) / 60, key: 1, mode: 1 }
   });
@@ -127,8 +133,20 @@ test('ReccoBeats works without ISRC and cached primary features avoid all provid
   assert.strictEqual(helpers.resBody(res).isrc, '');
   res = callHandler({ recco: true, reccoCached: { id: RECCO_ID, features: { bpm: 100 } }, counters: counters });
   assert.strictEqual(helpers.resBody(res).source, 'reccobeats');
+  assert.ok(visualPlan.valid(helpers.resBody(res).visual_plan, 'abc123', 200000));
   assert.strictEqual(counters.reccoRequests.length, 0);
   assert.strictEqual(counters.requests.length, 0);
+});
+
+test('server plans accompany provider errors without hiding errors or adding cache operations', function () {
+  var counters = {}, res = callHandler({ cached: { error: 'No archive data.' }, counters: counters });
+  var body = helpers.resBody(res);
+  assert.strictEqual(res.statusCode, 404);
+  assert.match(body.error, /No archive data/);
+  assert.ok(visualPlan.valid(body.visual_plan, 'abc123', 200000));
+  assert.strictEqual(counters.saved, undefined);
+  assert.strictEqual(counters.requests.length, 0);
+  assert.deepStrictEqual(body.visual_plan, helpers.resBody(callHandler({ reccoCacheError: new Error('cache down') })).visual_plan);
 });
 
 test('ReccoBeats misses, malformed features, outages and rate limits fall back to AcousticBrainz', function () {

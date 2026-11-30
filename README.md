@@ -19,7 +19,7 @@ Since we need to use Vercel anyways, the webapp creates a shortcode for a "badge
 
 Credits and notices:
 - Skin bitmaps: the Winamp 2.91 base skin (`vendor/winamp-skin/base-2.91`), as distributed with [Webamp](https://github.com/captbaritone/webamp) (MIT) by Jordan Eldredge and [winamp2-js](https://github.com/rvpanoz/winamp2-js). Sprite coordinates follow Webamp's skin sprite map. `scripts/build-winamp-skin.py` converts the BMPs into the PNG sheets the page uses.
-- Milkdrop window: [OldMilk](https://www.npmjs.com/package/@turbolego/oldmilk), vendored in `vendor/oldmilk` with small local changes.
+- Milkdrop window: [OldMilk](https://github.com/turbolego/OldMilk), vendored in `vendor/oldmilk` from the `@turbolego/oldmilk` 0.1.2 baseline with renderer fixes also contributed upstream in [commit 2dea92a](https://github.com/turbolego/OldMilk/commit/2dea92afea39ecae3052af1c9e2e54c8dc4af449). The app keeps its own host-driven integration rather than OldMilk's standalone auto-start.
 - Winamp is a trademark of Winamp SA / Nullsoft. This project is not affiliated with Winamp.
 
 ## What this project solves
@@ -48,7 +48,7 @@ flowchart TB
     Winamp["Winamp controller<br/>winamp.js and bitmap skin"]
     Milk["OldMilk<br/>WebGL or Canvas 2D"]
     Prefs["localStorage<br/>view, EQ, layout and background"]
-    Memory["Browser memory<br/>20 feature profiles and current-track BPM"]
+    Memory["Browser memory<br/>20 feature profiles with plans<br/>current-track fallback plan and BPM"]
     GitHub["GitHub README / image proxy"]
     iPad --> Winamp
     Winamp -->|"48 generated bands"| Milk
@@ -59,7 +59,7 @@ flowchart TB
     CDN["Static assets / CDN"]
     Auth["/api/auth/*<br/>OAuth, pairing and logout"]
     Playback["/api/spotify/*<br/>state, commands and search"]
-    Features["/api/vis-map<br/>validated song features"]
+    Features["/api/vis-map<br/>validated song features<br/>server-generated visual plans"]
     Badge["/api/badge/*<br/>public SVG generation"]
     Helpers["_lib.js and _kv.js<br/>encrypted sessions, HTTP and Redis"]
   end
@@ -160,7 +160,7 @@ flowchart TD
   BrowserCache -->|"yes"| Profile["Validated provider profile"]
   BrowserCache -->|"no"| Route["GET /api/vis-map<br/>validate request and paired session"]
   Route --> ReccoCache{"ReccoBeats Redis cache"}
-  ReccoCache -->|"positive hit"| Profile
+  ReccoCache -->|"positive hit"| Compile["Vercel visual-plan compiler<br/>public/js/visual-plan.js<br/>rhythm, chroma and temporal envelopes"]
   ReccoCache -->|"cached miss"| Fallback{"ISRC available?"}
   ReccoCache -->|"uncached"| Gate{"Shared cooldown and<br/>lookup rate limit allow access?"}
   Gate -->|"yes"| Lookup["ReccoBeats: GET /v1/track?ids=SpotifyID<br/>then GET /v1/track/ReccoID/audio-features"]
@@ -168,11 +168,11 @@ flowchart TD
   Lookup --> ReccoValid{"Exact recording match<br/>and valid tempo/features?"}
   ReccoValid -->|"yes"| Normalize["Normalize tempo, energy,<br/>danceability, loudness and key"]
   Normalize --> SaveRecco["Cache ReccoBeats profile<br/>7 days"]
-  SaveRecco --> Profile
+  SaveRecco --> Compile
   ReccoValid -->|"missing, invalid or unavailable"| Fallback
   Fallback -->|"yes"| ArchiveCache{"AcousticBrainz Redis cache"}
   Fallback -->|"no"| Error["Explicit unavailable/error response"]
-  ArchiveCache -->|"positive hit"| Profile
+  ArchiveCache -->|"positive hit"| Compile
   ArchiveCache -->|"cached miss"| Error
   ArchiveCache -->|"uncached"| MusicBrainz["Shared rate limit, then MusicBrainz<br/>GET /ws/2/isrc/ISRC?fmt=json"]
   MusicBrainz --> Match{"One recording matches<br/>the track duration?"}
@@ -180,11 +180,12 @@ flowchart TD
   Match -->|"no or request fails"| Error
   Archive --> ArchiveValid{"Archive duration and<br/>features valid?"}
   ArchiveValid -->|"yes"| SaveArchive["Normalize and cache archive profile<br/>7 days"]
-  SaveArchive --> Profile
+  SaveArchive --> Compile
   ArchiveValid -->|"no or request fails"| Error
   ReccoCache -->|"cache unavailable"| Error
-  Profile --> Visuals["Generated visual bands<br/>source label identifies provider"]
-  Error --> Generated["Generated track-ID profile<br/>optional temporary manual BPM"]
+  Compile --> Profile
+  Profile --> Visuals["Generated visual bands<br/>source label identifies provider and server plan"]
+  Error --> Generated["Server-generated fallback plan when reachable<br/>otherwise local track-ID visuals"]
   Generated --> Visuals
 ```
 
@@ -199,10 +200,10 @@ flowchart LR
   State["app.js playback state<br/>track, progress, duration and pause state"] --> UI["Regular / minimalist dashboard"]
   State --> Clock["Winamp playback clock<br/>interpolates position while playing"]
   State --> Clear["Clear stale legacy analysis<br/>on track change or no active track"]
-  Features["ReccoBeats or AcousticBrainz<br/>normalized track profile"] --> Profile["Current visual profile"]
-  Seed["Track-ID generated fallback"] --> Profile
+  Features["Vercel response<br/>provider features and generated visual plan"] --> Profile["Current visual profile"]
+  Seed["Server-generated fallback plan<br/>or local track-ID fallback"] --> Profile
   BPM["Optional current-track BPM<br/>memory only, no per-song storage"] -->|"override tempo"| Profile
-  Profile --> Spectrum["Deterministic spectrum generator<br/>profile, playback time, duration and EQ"]
+  Profile --> Spectrum["Deterministic spectrum generator<br/>rhythm patterns, chroma, temporal envelopes<br/>playback time, duration and EQ"]
   Clock --> Spectrum
   EQ["Winamp EQ and preamp<br/>visual weighting only"] --> Spectrum
   Spectrum --> Main["Main analyzer / oscilloscope<br/>Canvas 2D"]
@@ -215,7 +216,26 @@ flowchart LR
   Clear -.-> Engine
 ```
 
-The default path never automatically requests Spotify Audio Analysis. OldMilk receives generated, descriptor-shaped bands, **not captured audio, a live FFT, or accurate beat timestamps**. Animation follows play/pause, seek and track duration; rendering stops while Winamp or the page is hidden. EQ and manual tempo affect visuals only, not Spotify's sound. See [Free song-data alternatives for OldMilk](#free-song-data-alternatives-for-oldmilk) for provider limitations and policy considerations.
+The default path never automatically requests Spotify Audio Analysis. OldMilk receives generated, descriptor-shaped bands, **not captured audio, a live FFT, or accurate beat timestamps**. A bounded perceptual response to low-frequency levels and overall band activity drives preset expansion, color and brightness in both WebGL and Canvas 2D, plus WebGL feedback zoom; even low-level inputs remain visibly responsive rather than leaving a mostly time-driven idle pattern. The input bands and provider descriptors are not amplified or relabeled as measured audio. Animation follows play/pause, seek and track duration; rendering stops while Winamp or the page is hidden. EQ and manual tempo affect visuals only, not Spotify's sound. See [Free song-data alternatives for OldMilk](#free-song-data-alternatives-for-oldmilk) for provider limitations and policy considerations.
+
+The vendored renderer uses 48 CPU bands averaged into 16 WebGL uniforms for older GPUs. Beat peaks also affect ribbon width and star size/brightness; Canvas 2D ring radii are clamped to prevent strong peaks from interrupting rendering. Winamp calls `setBands` and `render(playbackSeconds)` from its single loop. The standalone auto-initialization remains available in upstream OldMilk, but is intentionally omitted from this app's copy.
+
+### Vercel-generated visualization data
+
+`GET /api/vis-map` compiles a compact `visual_plan` on the server using the matched ReccoBeats or AcousticBrainz features, track ID and duration. OldMilk still renders locally; Vercel does not render video or capture Spotify audio.
+
+The versioned plan contains:
+
+- `version`, `generated: true`, `track_id`, `duration_ms` and `bpm` for validation and provenance.
+- `patterns`: 16-beat kick/snare patterns and 32 half-beat hat levels, shaped by danceability and onset density.
+- `chroma`: 12 generated visual pitch-class weights inspired by key and major/minor mode, not an extracted chromagram.
+- `sections`: at most 65 timestamped intensity, bass and brightness control points. The browser smoothly interpolates these procedural envelopes to vary the visual character throughout the track.
+
+These are **authored procedural rhythms and visual sections, not detected song structure, beat offsets or audio measurements**. Unknown descriptors use deterministic track-ID defaults. Provider errors retain their HTTP status, reason and retry behavior while supplying a generated fallback plan after authentication; network failures retain the existing local generator. The source label includes `(server plan)` when a validated plan is in use.
+
+Plans remain below 12 KB, including for the maximum supported 24-hour duration. Compilation uses the existing cached descriptors and adds no Redis operations, per-frame requests, paid services or persistent browser storage. Only the already bounded in-memory feature cache retains successful plans. Clients check identity, duration, tempo, version, array bounds and ordered timestamps before using them. Manual BPM changes the pattern timing without altering duration-based envelopes and remains temporary.
+
+No additional environment variables or dependency installation are needed. Deploy the latest main branch and reload the player to load the updated, cache-versioned scripts. A `(server plan)` source label confirms that the client accepted the server-generated data; without it, the local generator remains available. If visuals appear frozen, first check that Spotify reports active playback and that the page and Milkdrop window are visible.
 
 ## Adaptive playback updates
 
@@ -447,7 +467,7 @@ The **Winamp Mode** button opens a Winamp 2.x-style remote control for the same 
 iPad2Spotify is a remote: Spotify plays the audio on another device, and the Spotify Web API only provides playback state and commands, not the audio stream. Winamp Mode is designed around that rather than imitating a local player:
 
 - **Main window** — elapsed time (tap for remaining time), play/pause/stop indicator, a scrolling title marquee, position bar and the transport buttons. Previous/Play/Pause/Next send Spotify commands; Pause toggles like Winamp's, and Stop pauses Spotify because Spotify has no stop. Eject opens the artist/playlist search. Volume, balance, shuffle and repeat are shown but not controllable, since the command API does not include them.
-- **Visualizer** — the analyzer (tap to cycle analyzer, oscilloscope and off) and the Milkdrop window use deterministic generated bands. Free ReccoBeats descriptors supply tempo, key, energy, loudness and danceability first; AcousticBrainz archived descriptors are the fallback. A temporary manual BPM can override the current track's visual tempo. Otherwise, the track ID supplies a repeatable generated profile. It animates while playing, freezes when paused, and fades out when nothing is playing. These bands are not a measured live spectrum, and a BPM grid does not identify the recording's actual beat offsets or tempo changes.
+- **Visualizer** — the analyzer (tap to cycle analyzer, oscilloscope and off) and the Milkdrop window use deterministic generated bands. Free ReccoBeats descriptors supply tempo, key, energy, loudness and danceability first; AcousticBrainz archived descriptors are the fallback. Vercel compiles compact drum patterns, tonal weights and smoothly changing intensity/bass/brightness envelopes from these descriptors. A temporary manual BPM can override the current track's visual tempo. Otherwise, the track ID supplies a repeatable generated profile. It animates while playing, freezes when paused, and fades out when nothing is playing. These bands are not a measured live spectrum, and a BPM grid does not identify the recording's actual beat offsets or tempo changes.
 - **Equalizer** — ten bands plus preamp, ON, AUTO (a deterministic preset per track) and PRESETS (Winamp's built-in presets). The EQ shapes the visualizers only; it cannot change Spotify's sound. Settings are saved on the device.
 - **Playlist** — the tracks seen during this session, newest last, with the current track highlighted. It is a history, not Spotify's queue.
 - **Milkdrop** — toggle with the clutter bar's **V** button or the window's close button. It uses WebGL when available and a 2D canvas otherwise, rendering at about 30 fps while playing and not at all while paused or hidden.
@@ -472,7 +492,7 @@ Requests occur only while Winamp is active. Up to 20 profiles are retained in br
 
 For songs without provider data, open the Winamp main menu → **Options → Set visual tempo...** and enter a BPM between 20 and 300. The override applies only to the current track, survives pauses and later provider responses, and only affects visuals. It is never saved to device storage and resets when the track changes, Spotify reports no active track, or the page reloads. **Use automatic visual tempo** clears it immediately. Previously saved BPM overrides are removed from Winamp settings when the player loads them; other settings are preserved.
 
-The Milkdrop window labels its source: **ReccoBeats ... BPM - generated bands**, **AcousticBrainz ... BPM - generated bands** with the primary-provider fallback reason, **Manual ... BPM - generated bands**, or **Generated visuals** with an availability reason. Free descriptors shape the same spectrum generator used by both the analyzer and OldMilk's 48-band `setBands` input, including EQ weighting and track-duration fades. ReccoBeats energy and loudness control visual intensity; loudness in dB is mapped from -60–0 to a bounded 0–1 visual scale, and its danceability is already 0–1. AcousticBrainz average loudness controls amplitude and onset rate controls activity; key affects tonal placement for either provider. AcousticBrainz's [Essentia danceability](https://essentia.upf.edu/reference/streaming_Danceability.html), usually 0 to approximately 3, is scaled and capped to 0–1 for visual weighting; it is not Spotify's danceability metric.
+The Milkdrop window labels its source: **ReccoBeats ... BPM - generated bands**, **AcousticBrainz ... BPM - generated bands** with the primary-provider fallback reason, **Manual ... BPM - generated bands**, or **Generated visuals** with an availability reason. A validated server-generated plan adds **(server plan)** to the label, including when only generated fallback data is available. Free descriptors and plans shape the same spectrum generator used by both the analyzer and OldMilk's 48-band `setBands` input, including EQ weighting and track-duration fades. ReccoBeats energy and loudness control visual intensity; loudness in dB is mapped from -60–0 to a bounded 0–1 visual scale, and its danceability is already 0–1. AcousticBrainz average loudness controls amplitude and onset rate controls activity; key affects tonal placement for either provider. AcousticBrainz's [Essentia danceability](https://essentia.upf.edu/reference/streaming_Danceability.html), usually 0 to approximately 3, is scaled and capped to 0–1 for visual weighting; it is not Spotify's danceability metric.
 
 These alternatives do not remove Spotify's separate [Developer Policy](https://developer.spotify.com/policy) restriction on synchronizing sound recordings with visual media. This integration does not capture, download or analyze Spotify audio, and does not claim accurate beat synchronization; review the policy and obtain any required permissions before distributing a synchronized use case.
 
@@ -498,7 +518,7 @@ Playback controls generally require a Spotify Premium account and an active cont
 - `/api/spotify/search-artist` — searches Spotify for artists by name
 - `/api/spotify/search-playlist` — searches Spotify for playlists without using the session KV/Redis helper
 - `/api/spotify/audio-analysis` — optional deprecated analysis proxy for apps with eligible access; not automatically requested by the player
-- `/api/vis-map` — ReccoBeats-first feature lookup, MusicBrainz/AcousticBrainz fallback, and explicit failure reasons for generated/manual visuals
+- `/api/vis-map` — ReccoBeats-first feature lookup, MusicBrainz/AcousticBrainz fallback, compact server-generated `visual_plan`, and explicit failure reasons for generated/manual visuals
 - `/api/badge/create` — creates or refreshes the account's public badge (`/api/badge/<spotify-user-id>.svg`)
 - `/api/badge/<key>.svg` — returns the public GitHub-compatible SVG card
 
@@ -523,6 +543,16 @@ The frontend intentionally avoids `fetch`, ES modules, promises, `async`/`await`
 It uses ES5 JavaScript, `XMLHttpRequest`, old Safari-safe markup, and iOS Home Screen metadata. Vercel Functions run server-side and are independent of the iPad’s old JavaScript engine.
 
 The Home Screen icon (`apple-touch-icon`, 76 px for iPad 2 up to 180 px) and favicon are generated by `python3 scripts/build-icons.py` (needs Pillow). If an icon was already added to the Home Screen as a page screenshot, remove it and use **Add to Home Screen** again; iOS only reads the icon when the shortcut is created.
+
+## Development checks
+
+With Node.js installed, run:
+
+```bash
+npm test
+```
+
+The tests cover provider matching and fallback, compact/deterministic server plans, malformed or stale responses, temporary manual BPM, playback lifecycle, EQ weighting, ES5 compatibility and safe Canvas 2D rendering. WebGL output should also be checked in a browser; the Node tests do not emulate a GPU.
 
 ## Limitations
 

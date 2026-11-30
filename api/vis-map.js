@@ -1,5 +1,6 @@
 var lib = require('./_lib');
 var kv = require('./_kv');
+var visualPlan = require('../public/js/visual-plan');
 
 var USER_AGENT = 'iPad2Spotify/1.0 (https://github.com/turbolego/iPad2Spotify)';
 var MBID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,16 +66,20 @@ module.exports = function (req, res) {
     var reccoCooldownKey = 'rate:reccobeats-cooldown';
     var options = { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, timeout: 6000 };
     var reccoFailure;
+    function unavailable(status, error) {
+      return lib.json(res, status, { error: error, visual_plan: visualPlan.create(trackId, duration) });
+    }
     function failArchive(status, error) {
       if (status === 404 && (reccoFailure.status === 429 || reccoFailure.status === 503 || reccoFailure.status === 502)) status = reccoFailure.status;
       if ((status === 429 || status === 503) && reccoFailure.retryAfter) res.setHeader('Retry-After', reccoFailure.retryAfter);
-      return lib.json(res, status, { error: reccoFailure.error + ' ' + error });
+      return unavailable(status, reccoFailure.error + ' ' + error);
     }
     function reply(entry) {
       if (entry.error) return failArchive(404, entry.error);
       lib.json(res, 200, {
         type: 'track_profile', track_id: trackId, isrc: isrc, source: 'acousticbrainz',
-        mbid: entry.mbid, synthetic_bands: true, features: entry.features, fallback_reason: reccoFailure.error
+        mbid: entry.mbid, synthetic_bands: true, features: entry.features, fallback_reason: reccoFailure.error,
+        visual_plan: visualPlan.create(trackId, duration, entry.features)
       });
     }
     function save(entry) {
@@ -160,11 +165,12 @@ module.exports = function (req, res) {
     function replyRecco(entry) {
       lib.json(res, 200, {
         type: 'track_profile', track_id: trackId, isrc: isrc, source: 'reccobeats',
-        recco_id: entry.id, synthetic_bands: true, features: entry.features
+        recco_id: entry.id, synthetic_bands: true, features: entry.features,
+        visual_plan: visualPlan.create(trackId, duration, entry.features)
       });
     }
     lib.kvGet(reccoKey, function (cacheErr, cached) {
-      if (cacheErr) return lib.json(res, 503, { error: 'Song-feature cache is unavailable. Generated visuals remain available.' });
+      if (cacheErr) return unavailable(503, 'Song-feature cache is unavailable. Generated visuals remain available.');
       if (cached) {
         if (!cached.error) return replyRecco(cached);
         reccoFailure = cached;
