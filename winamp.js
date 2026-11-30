@@ -128,9 +128,10 @@
     }
     var loudness = unit('loudness'), dance = unit('danceability'), energy = unit('energy');
     if (energy !== null) {
-      p.energy = 0.2 + 0.8 * energy;
-      if (loudness !== null) p.energy *= 0.5 + 0.5 * loudness;
-    } else if (loudness !== null) p.energy = 0.2 + 0.8 * loudness;
+      // Song-level energy is visual character, not an audio-volume measurement.
+      p.energy = 0.55 + 0.45 * Math.sqrt(energy);
+      if (loudness !== null) p.energy *= 0.85 + 0.15 * loudness;
+    } else if (loudness !== null) p.energy = 0.55 + 0.45 * Math.sqrt(loudness);
     if (dance !== null) { p.bass = 0.4 + 0.6 * dance; p.busy = dance; }
     if (typeof features.onset_rate === 'number' && isFinite(features.onset_rate) && features.onset_rate >= 0) p.busy = clamp(features.onset_rate / 10, 0, 1);
     if (typeof features.key === 'number' && features.key >= 0 && features.key <= 11 && Math.floor(features.key) === features.key) p.key = features.key;
@@ -161,7 +162,7 @@
       hat = plan.patterns.hat[Math.floor(half) % 32] * Math.exp(-hph * 14);
     }
     var fadeIn = clamp(t / 3, 0, 1), fadeOut = durationSec > 0 ? clamp((durationSec - t) / 4, 0, 1) : 1;
-    var env = (0.55 + 0.45 * noise(seed + 3, beat / 32)) * fadeIn * fadeOut * profile.energy;
+    var env = (0.55 + 0.45 * noise(seed + 3, beat / 32)) * profile.energy;
     if (section) env *= section.intensity;
     var melody = 0.15 + 0.6 * noise(seed + 5, beat / 2), tone = 0.6 + 0.4 * noise(seed + 13, beat);
     if (profile.key !== null) melody = 0.15 + 0.6 * ((melody + profile.key / 12) % 1);
@@ -178,8 +179,10 @@
         var tonalWeight = plan.chroma[Math.min(35, Math.floor(f * 36)) % 12];
         partial = partial * (0.35 + tonalWeight * 0.9) + 0.12 * tonalWeight * profile.bright * tone;
       }
-      var v = env * (base * 0.55 + low + mid + high + partial) * Math.pow(10, eqGainDb(eq, f) / 20);
-      out[i] = clamp(v, 0, 1);
+      var v = env * (base * 0.55 + low + mid + high + partial);
+      // Lift weak bands without hard clipping; apply EQ and fades afterwards.
+      var sensitive = 1 - Math.exp(-3 * v);
+      out[i] = clamp(sensitive * fadeIn * fadeOut * Math.pow(10, eqGainDb(eq, f) / 20), 0, 1);
     }
     return out;
   }

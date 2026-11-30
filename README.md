@@ -220,6 +220,8 @@ The default path never automatically requests Spotify Audio Analysis. OldMilk re
 
 The vendored renderer uses 48 CPU bands averaged into 16 WebGL uniforms for older GPUs. Beat peaks also affect ribbon width and star size/brightness; Canvas 2D ring radii are clamped to prevent strong peaks from interrupting rendering. Winamp calls `setBands` and `render(playbackSeconds)` from its single loop. The standalone auto-initialization remains available in upstream OldMilk, but is intentionally omitted from this app's copy.
 
+Generated bands use a higher visual-energy floor and a bounded sensitivity curve to keep quiet descriptors from collapsing the analyzer to one or two pixels. OldMilk's bass/activity response uses soft knees rather than early hard ceilings, so stronger bands still vary on beats. This app-specific sensitivity tuning changes neither provider BPM nor Spotify audio; EQ gain and track fades apply after the band curve, and paused playback still freezes both displays. The optional legacy measured-band path is unchanged.
+
 ### Vercel-generated visualization data
 
 `GET /api/vis-map` compiles a compact `visual_plan` on the server using the matched ReccoBeats or AcousticBrainz features, track ID and duration. OldMilk still renders locally; Vercel does not render video or capture Spotify audio.

@@ -80,6 +80,39 @@ test('free archive tempo, loudness and key change the bands delivered to OldMilk
   assert.ok(bands(base, 200).every((v) => v === 0));
 });
 
+test('generated sensitivity keeps weak provider tracks visible without flattening beats', () => {
+  const mean = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+  for (const features of [
+    { bpm: 90.495, energy: 0.0304, loudness: 0.6587, danceability: 0.355 },
+    { bpm: 94.969, energy: 0.741, loudness: 0.90945, danceability: 0.574 }
+  ]) {
+    for (const planned of [false, true]) {
+      const profile = W.trackProfile('abc123', features, 'reccobeats');
+      if (planned) profile.visualPlan = VisualPlan.create('abc123', 200000, features);
+      const frames = Array.from({ length: 240 }, (_, i) =>
+        W.spectrum(profile, 30 + i / 60, 200, flatEq(), new Array(48)));
+      const bass = frames.map(bands => mean(bands.slice(0, 9)));
+      assert.ok(mean(frames.map(mean)) > 0.22, 'bands must average more than 3.5 analyzer pixels');
+      assert.ok(Math.max(...bass) - Math.min(...bass) > 0.15, 'bass must retain visible beat contrast');
+      assert.ok(frames.flat().every(v => Number.isFinite(v) && v >= 0 && v <= 1));
+      assert.ok(frames.flat().filter(v => v >= 0.98).length / (frames.length * 48) < 0.01,
+        'sensitivity must not pin bands to the ceiling');
+    }
+  }
+});
+
+test('sensitivity preserves EQ attenuation and linear track-end fades', () => {
+  const profile = W.trackProfile('abc123', { bpm: 120, energy: 0.03 }, 'reccobeats');
+  profile.visualPlan = VisualPlan.create('abc123', 200000, { bpm: 120, energy: 0.03 });
+  const flat = W.spectrum(profile, 30, 200, flatEq(), new Array(48));
+  const cutEq = flatEq(); cutEq.preamp = 0;
+  const cut = W.spectrum(profile, 30, 200, cutEq, new Array(48));
+  const fading = W.spectrum(profile, 199, 200, flatEq(), new Array(48));
+  const unfaded = W.spectrum(profile, 199, 1000, flatEq(), new Array(48));
+  flat.forEach((value, i) => assert.ok(Math.abs(cut[i] - value * Math.pow(10, -12 / 20)) < 1e-12));
+  fading.forEach((value, i) => assert.ok(Math.abs(value - unfaded[i] * 0.25) < 1e-12));
+});
+
 test('invalid provider tempo keeps the generated track profile', () => {
   [null, {}, { bpm: '120' }, { bpm: Infinity }, { bpm: 0 }].forEach((features) => {
     assert.deepStrictEqual(W.trackProfile('abc123', features), W.trackProfile('abc123'));
@@ -112,6 +145,8 @@ test('OldMilk Canvas 2D safely renders strong peaks and visibly brightens for ev
   for (let i = 0; i < 9; i++) beat[i] = 0.3;
   Object.keys(OldMilk.PRESETS).forEach(preset => {
     assert.ok(draw(preset, beat) > draw(preset, levels) * 1.15, preset + ' must respond to low-frequency beats, not only time');
+    assert.ok(draw(preset, new Array(48).fill(0.8)) > draw(preset, new Array(48).fill(0.55)) * 1.05,
+      preset + ' must still respond when both inputs exceed the old activity ceiling');
   });
   draw('Prismatic Hourglass Tunnel', new Array(48).fill(1), Math.PI * 1.5 / (0.9 * 1.4));
 });
