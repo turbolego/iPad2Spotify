@@ -135,6 +135,7 @@
 #winamp .wa-md-right-bottom{bottom:14px;right:0;width:8px;height:24px;background:url(vendor/winamp-skin/gen-right-bottom.png) no-repeat}
 #winamp .wa-md-bottom{bottom:0;left:0;width:275px;height:14px;background:url(vendor/winamp-skin/gen-bottom.png) no-repeat}
 #winamp .wa-md-canvas{top:20px;left:11px;background:#000;-webkit-transition:opacity 1.5s;transition:opacity 1.5s}
+#winamp .wa-md-info{position:absolute;left:11px;right:8px;bottom:14px;padding:2px 4px;background:rgba(0,0,0,.75);color:#b9d9bc;font:9px Tahoma,Verdana,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
 #winamp.wa-stopped .wa-md-canvas{opacity:0}
 #winamp .wa-md-close{top:2px;left:261px;width:11px;height:10px}
 

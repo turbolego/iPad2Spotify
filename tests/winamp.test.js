@@ -6,10 +6,11 @@ const path = require('path');
 const W = require('../winamp.js');
 
 const root = path.join(__dirname, '..');
+const ISRC = 'USATO1400522';
 const track = (over) => Object.assign({
   is_playing: true,
   progress_ms: 30000,
-  item: { id: 'abc123', name: 'Song', duration_ms: 200000, album: { name: 'Album' }, artists: [{ name: 'A' }, { name: 'B' }] }
+  item: { id: 'abc123', name: 'Song', duration_ms: 200000, external_ids: { isrc: ISRC }, album: { name: 'Album' }, artists: [{ name: 'A' }, { name: 'B' }] }
 }, over);
 const flatEq = () => ({ on: true, preamp: 50, bands: [50, 50, 50, 50, 50, 50, 50, 50, 50, 50] });
 
@@ -20,6 +21,7 @@ test('fromSpotify maps a playing track', () => {
   assert.strictEqual(s.title, 'Song');
   assert.strictEqual(s.trackId, 'abc123');
   assert.strictEqual(s.durationMs, 200000);
+  assert.strictEqual(s.isrc, ISRC);
   assert.strictEqual(s.progressMs, 30000);
 });
 
@@ -61,6 +63,285 @@ test('spectrum fades in at the start and out at the end of a track', () => {
   const sum = (arr) => arr.reduce((s, v) => s + v, 0);
   assert.strictEqual(sum(W.spectrum(p, 0, 200, flatEq(), new Array(19))), 0);
   assert.strictEqual(sum(W.spectrum(p, 200, 200, flatEq(), new Array(19))), 0);
+});
+
+test('free archive tempo, loudness and key change the bands delivered to OldMilk', () => {
+  const bands = (features, time) => W.spectrum(W.trackProfile('abc123', features), time, 200, flatEq(), new Array(48));
+  const base = { bpm: 120, loudness: 0.2, key: 0 };
+  const quiet = bands(base, 42.5);
+  assert.deepStrictEqual(quiet, bands(base, 42.5), 'seeking back must reproduce generated bands');
+  assert.notDeepStrictEqual(quiet, bands({ bpm: 80, loudness: 0.2, key: 0 }, 42.5));
+  assert.notDeepStrictEqual(quiet, bands({ bpm: 120, loudness: 0.2, key: 7 }, 42.5));
+  const loud = bands({ bpm: 120, loudness: 0.9, key: 0 }, 42.5);
+  assert.ok(loud.reduce((a, b) => a + b, 0) > quiet.reduce((a, b) => a + b, 0));
+  loud.forEach((v) => assert.ok(Number.isFinite(v) && v >= 0 && v <= 1));
+  assert.ok(bands(base, 200).every((v) => v === 0));
+});
+
+test('invalid provider tempo keeps the generated track profile', () => {
+  [null, {}, { bpm: '120' }, { bpm: Infinity }, { bpm: 0 }].forEach((features) => {
+    assert.deepStrictEqual(W.trackProfile('abc123', features), W.trackProfile('abc123'));
+  });
+});
+
+function freeProfile(trackId, bpm, extras) {
+  return { type: 'track_profile', source: 'acousticbrainz', isrc: ISRC, track_id: trackId,
+    synthetic_bands: true, features: Object.assign({ bpm: bpm }, extras) };
+}
+
+function featureVisualizer(options) {
+  options = options || {};
+  const nodes = {}, timers = new Map(), frames = new Map(), requests = [], rendered = [];
+  let nextId = 0, lastBands;
+  function node(name) {
+    if (!nodes[name]) nodes[name] = {
+      className: '', style: {}, width: 256, height: 200,
+      querySelector: node, querySelectorAll: () => [], getElementsByTagName: () => [],
+      addEventListener: () => {}, getContext: () => null
+    };
+    return nodes[name];
+  }
+  function XHR() { requests.push(this); }
+  XHR.prototype.open = function (method, url) { this.url = url; };
+  XHR.prototype.send = function () {};
+  const milk = {
+    resize: () => {}, clear: () => {}, loadPreset: () => {},
+    setBands: (bands) => { lastBands = bands.slice(); },
+    render: (time) => { rendered.push({ time: time, bands: lastBands }); }
+  };
+  const win = {
+    document: { documentElement: {}, addEventListener: () => {}, hidden: false },
+    innerWidth: 1024, innerHeight: 768, addEventListener: () => {}, XMLHttpRequest: XHR,
+    setTimeout: (cb, delay) => { const id = ++nextId; timers.set(id, { cb: cb, delay: delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    requestAnimationFrame: (cb) => { const id = ++nextId; frames.set(id, cb); return id; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    prompt: () => options.promptValue,
+    OldMilk: { createVisualizer: () => milk }
+  };
+  const mode = W.create({ root: node('root'), window: win, storage: options.storage || null });
+  return {
+    mode: mode, requests: requests, rendered: rendered, status: () => node('.wa-md-info').textContent,
+    action: (action) => node('root').onclick({
+      target: { getAttribute: (name) => name === 'data-action' ? action : null, parentNode: node('.wa-menu') }
+    }),
+    respond: (index, status, data, headers) => {
+      const xhr = requests[index];
+      xhr.getResponseHeader = (name) => headers && headers[name];
+      xhr.status = status; xhr.responseText = JSON.stringify(data); xhr.onload();
+    },
+    initMilk: () => {
+      const [id, timer] = Array.from(timers.entries()).find((entry) => entry[1].delay === 0);
+      timers.delete(id); timer.cb();
+    },
+    frame: () => {
+      const [id, cb] = frames.entries().next().value;
+      frames.delete(id); cb();
+    },
+    retry: (delay = 2100) => {
+      const entry = Array.from(timers.entries()).find((item) => item[1].delay === delay);
+      if (!entry) return false;
+      timers.delete(entry[0]); entry[1].cb();
+      return true;
+    }
+  };
+}
+
+test('Winamp requests independent features only while active and renders them through OldMilk', () => {
+  const h = featureVisualizer();
+  h.mode.update(track());
+  assert.strictEqual(h.requests.length, 0);
+  h.mode.show();
+  assert.strictEqual(h.requests[0].url, '/api/vis-map?track_id=abc123&isrc=' + ISRC + '&duration_ms=200000');
+  h.respond(0, 200, freeProfile('abc123', 140, { loudness: 0.8, key: 7 }));
+  h.initMilk();
+  h.frame(); h.frame();
+  assert.match(h.status(), /AcousticBrainz 140\.0 BPM - generated bands/);
+  const frame = h.rendered[0];
+  assert.deepStrictEqual(frame.bands, W.spectrum(W.trackProfile('abc123', { bpm: 140, loudness: 0.8, key: 7 }), frame.time, 200, flatEq(), new Array(48)));
+  const count = h.rendered.length;
+  h.mode.update(track({ is_playing: false }));
+  assert.strictEqual(h.rendered.length, count, 'paused playback must not render');
+  h.mode.hide();
+  h.mode.show();
+  assert.strictEqual(h.requests.length, 1, 'cached song must not be requested again');
+  h.mode.hide();
+});
+
+test('ReccoBeats features drive OldMilk and manual BPM survives a primary-provider response', () => {
+  const h = featureVisualizer({ promptValue: '95' });
+  h.mode.update(track()); h.mode.show();
+  const data = freeProfile('abc123', 90.495, { energy: 0.0304, loudness: 0.6587, danceability: 0.355, key: 1 });
+  data.source = 'reccobeats';
+  h.respond(0, 200, data);
+  h.initMilk(); h.frame(); h.frame();
+  assert.match(h.status(), /ReccoBeats 90\.5 BPM - generated bands/);
+  const frame = h.rendered[0];
+  assert.deepStrictEqual(frame.bands, W.spectrum(W.trackProfile('abc123', data.features, 'reccobeats'), frame.time, 200, flatEq(), new Array(48)));
+  const quiet = W.trackProfile('abc123', data.features, 'reccobeats');
+  const energetic = W.trackProfile('abc123', Object.assign({}, data.features, { energy: 0.9 }), 'reccobeats');
+  assert.ok(energetic.energy > quiet.energy);
+  h.mode.hide();
+  const pending = featureVisualizer({ promptValue: '95' });
+  pending.mode.update(track()); pending.mode.show(); pending.action('visual-tempo');
+  pending.respond(0, 200, data);
+  assert.match(pending.status(), /Manual 95\.0 BPM/);
+  pending.action('visual-tempo-auto');
+  assert.match(pending.status(), /ReccoBeats 90\.5 BPM/);
+  pending.mode.hide();
+});
+
+test('late song-feature responses cannot replace the current song or survive a cleared session', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  const other = track();
+  other.item.id = 'def456';
+  h.mode.update(other);
+  h.respond(0, 200, freeProfile('abc123', 80));
+  assert.doesNotMatch(h.status(), /80/);
+  h.respond(1, 200, freeProfile('def456', 160));
+  assert.match(h.status(), /160/);
+  h.mode.update(track());
+  assert.match(h.status(), /80/);
+  h.mode.update(null);
+  h.mode.update(other);
+  const pending = h.requests.length - 1;
+  h.mode.update(null);
+  h.respond(pending, 200, freeProfile('def456', 99));
+  assert.strictEqual(h.status(), 'Nothing playing');
+  h.mode.update(other);
+  assert.doesNotMatch(h.status(), /99/);
+  h.mode.hide();
+});
+
+test('missing archive coverage visibly retains generated visuals without disabling other songs', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  h.respond(0, 404, { error: 'No archive data for this song' });
+  assert.match(h.status(), /Generated visuals.*No archive data/);
+  h.initMilk(); h.frame(); h.frame();
+  assert.ok(h.rendered[0].bands.some((v) => v > 0));
+  const other = track(); other.item.id = 'def456';
+  h.mode.update(other);
+  assert.strictEqual(h.requests.length, 2);
+  h.respond(1, 200, freeProfile('def456', 90));
+  assert.match(h.status(), /AcousticBrainz 90/);
+  h.mode.hide();
+});
+
+test('song-feature timeouts and mismatched responses keep an explicit generated fallback', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  h.requests[0].ontimeout();
+  assert.match(h.status(), /Generated visuals.*timed out/);
+  h.respond(0, 200, freeProfile('abc123', 140));
+  assert.doesNotMatch(h.status(), /AcousticBrainz 140/);
+  const other = track(); other.item.id = 'def456';
+  h.mode.update(other);
+  h.respond(1, 200, freeProfile('abc123', 140));
+  assert.match(h.status(), /Generated visuals.*invalid song features/);
+  h.mode.hide();
+});
+
+test('manual tempo applies only to the current track and never writes to storage', () => {
+  const saved = {};
+  const options = { promptValue: '110', storage: {
+    getItem: (key) => saved[key] || null,
+    setItem: (key, value) => { saved[key] = value; }
+  } };
+  const h = featureVisualizer(options);
+  h.mode.update(track()); h.mode.show();
+  h.action('visual-tempo');
+  assert.match(h.status(), /Manual 110\.0 BPM/);
+  h.respond(0, 200, freeProfile('abc123', 140, { loudness: 0.8 }));
+  assert.match(h.status(), /Manual 110\.0 BPM/);
+  h.mode.update(track({ is_playing: false }));
+  assert.match(h.status(), /Manual 110\.0 BPM/);
+  h.mode.update(track());
+  h.initMilk(); h.frame(); h.frame();
+  const expected = W.trackProfile('abc123', { bpm: 140, loudness: 0.8 }); expected.bpm = 110;
+  assert.deepStrictEqual(h.rendered[0].bands, W.spectrum(expected, h.rendered[0].time, 200, flatEq(), new Array(48)));
+  h.action('visual-tempo-auto');
+  assert.match(h.status(), /AcousticBrainz 140\.0 BPM/);
+  options.promptValue = '999';
+  h.action('visual-tempo');
+  assert.match(h.status(), /AcousticBrainz 140\.0 BPM/);
+  options.promptValue = '110';
+  h.action('visual-tempo');
+  const other = track(); other.item.id = 'def456';
+  h.mode.update(other);
+  assert.doesNotMatch(h.status(), /Manual/);
+  h.mode.update(track());
+  assert.match(h.status(), /AcousticBrainz 140\.0 BPM/);
+  h.action('visual-tempo');
+  h.mode.update(null);
+  h.mode.update(track());
+  assert.doesNotMatch(h.status(), /Manual/);
+  h.action('visual-tempo');
+  h.mode.hide();
+  const reloaded = featureVisualizer(options);
+  reloaded.mode.update(track()); reloaded.mode.show();
+  assert.doesNotMatch(reloaded.status(), /Manual/);
+  assert.deepStrictEqual(saved, {}, 'setting or clearing manual BPM must not store anything');
+  reloaded.mode.hide();
+});
+
+test('loading settings removes legacy saved tempos while preserving other settings', () => {
+  const old = { remaining: true, vis: 'oscilloscope', tempos: [{ trackId: 'abc123', bpm: 110 }] };
+  let saved = JSON.stringify(old);
+  const settings = W.loadSettings({
+    getItem: () => saved,
+    setItem: (key, value) => { assert.strictEqual(key, 'ipad2spotify.winamp'); saved = value; }
+  });
+  assert.deepStrictEqual(JSON.parse(saved), { remaining: true, vis: 'oscilloscope' });
+  assert.strictEqual(settings.remaining, true);
+  assert.strictEqual(settings.vis, 'oscilloscope');
+  assert.strictEqual(settings.tempos, undefined);
+});
+
+test('missing ISRC still looks up ReccoBeats and preserves manual tempo across ISRC enrichment', () => {
+  const h = featureVisualizer({ promptValue: '95' });
+  const data = track(); delete data.item.external_ids;
+  h.mode.update(data); h.mode.show();
+  assert.strictEqual(h.requests.length, 1);
+  assert.match(h.requests[0].url, /isrc=&duration_ms=200000/);
+  const primary = freeProfile('abc123', 100);
+  primary.source = 'reccobeats'; primary.isrc = '';
+  h.respond(0, 200, primary);
+  assert.match(h.status(), /ReccoBeats 100\.0 BPM/);
+  h.action('visual-tempo');
+  assert.match(h.status(), /Manual 95\.0 BPM/);
+  h.mode.update(track());
+  assert.strictEqual(h.requests.length, 2);
+  h.respond(1, 200, freeProfile('abc123', 140));
+  assert.match(h.status(), /Manual 95\.0 BPM/);
+  h.mode.hide();
+});
+
+test('provider Retry-After delays the single browser retry', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  h.respond(0, 429, { error: 'ReccoBeats busy' }, { 'Retry-After': '8' });
+  assert.strictEqual(h.retry(), false);
+  assert.strictEqual(h.retry(8000), true);
+  assert.strictEqual(h.requests.length, 2);
+  h.mode.hide();
+});
+
+test('busy free APIs retry once and never retry a previous or hidden song', () => {
+  const h = featureVisualizer();
+  h.mode.update(track()); h.mode.show();
+  h.respond(0, 429, { error: 'Free lookup busy' });
+  assert.strictEqual(h.retry(), true);
+  assert.strictEqual(h.requests.length, 2);
+  h.respond(1, 503, { error: 'Free lookup unavailable' });
+  assert.strictEqual(h.retry(), false, 'second failure must not schedule another retry');
+  const other = track(); other.item.id = 'def456';
+  h.mode.update(other);
+  h.respond(2, 429, { error: 'Free lookup busy' });
+  h.mode.hide();
+  h.retry();
+  assert.strictEqual(h.requests.length, 3, 'hiding Winamp must suppress queued retries');
 });
 
 test('EQ shapes the spectrum and can be switched off', () => {

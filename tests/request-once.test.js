@@ -39,8 +39,34 @@ test('request() calls back exactly once when timeout + error race', function () 
     lib.request('https://example.com/x', {}, function (err, status, data) {
       seen.push({ err: err && err.message, status: status, data: data });
     });
+
   } finally { require('https').request = orig; }
   // Without the one-shot guard, BOTH the destroy() error and the earlier
   // callback would fire -> seen.length > 1. Guard ensures exactly one.
   assert.strictEqual(seen.length, 1, 'callback must fire exactly once, got ' + seen.length);
+});
+
+test('request() exposes upstream headers for provider Retry-After handling', function () {
+  var events = {}, response = {
+    statusCode: 429, headers: { 'retry-after': '8' },
+    on: function (name, cb) { events[name] = cb; return this; }
+  };
+  var orig = require('https').request, seen;
+  require('https').request = function (options, cb) {
+    var req = buildFakeReq();
+    req.end = function () {
+      cb(response);
+      events.data(Buffer.from('{"error":"busy"}'));
+      events.end();
+    };
+    return req;
+  };
+  try {
+    lib.request('https://example.com/x', {}, function (err, status, data, text, headers) {
+      seen = { err: err, status: status, data: data, text: text, headers: headers };
+    });
+  } finally { require('https').request = orig; }
+  assert.deepStrictEqual(seen, {
+    err: null, status: 429, data: { error: 'busy' }, text: '{"error":"busy"}', headers: { 'retry-after': '8' }
+  });
 });

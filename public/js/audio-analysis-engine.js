@@ -155,6 +155,11 @@
         xhr.send();
       };
       window.requestAudioAnalysis = sendRequest;
+      window.clearAudioAnalysis = function () {
+        self.requestGen += 1;
+        self.loadAnalysis(null);
+        message('');
+      };
       window.audioAnalysis = self;
     }
   };

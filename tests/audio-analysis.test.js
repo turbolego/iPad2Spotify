@@ -33,7 +33,7 @@ function callWithSegments(segments, options) {
         callback(null, 200, { segments: segments });
       }
     },
-    kvSet: function (key, value, ttl, callback) { callback(null); }
+    kvSet: function (key, value, ttl, callback) { count('save'); callback(null); }
   };
   Object.keys(replacements).forEach(function (key) {
     originals[key] = lib[key];
@@ -105,53 +105,38 @@ test('analysis requests are rate limited before session, cache, and Spotify work
   assert.strictEqual(counters.upstream || 0, 0);
 });
 
-test('audio-analysis 403 falls back to synthesized segments from audio-features', function () {
+test('audio-analysis status-only 403 explains app restrictions without calling audio-features', function () {
   var counters = {};
-  var syntheticFeatures = {
-    duration_ms: 210000,
-    tempo: 120,
-    key: 0,
-    mode: 1,
-    time_signature: 4,
-    energy: 0.8,
-    loudness: -8,
-    danceability: 0.7,
-    acousticness: 0.3,
-    instrumentalness: 0.1
-  };
-  // First request to audio-analysis returns 403, second to audio-features returns 200
   var res = callWithSegments([], {
     counters: counters,
-    requestResponses: [
-      [403, {}],
-      [200, syntheticFeatures]
-    ]
+    requestResponses: [[403, { error: { status: 403 } }]]
   });
-  assert.strictEqual(res.statusCode, 200, 'Should return 200 with synthesized data on 403');
+  assert.strictEqual(res.statusCode, 403);
   var payload = helpers.resBody(res);
-  assert.ok(Array.isArray(payload.segments), 'Should have segments array');
-  assert.ok(payload.segments.length > 0, 'Should have at least one segment');
-  assert.strictEqual(typeof payload.segments[0].start, 'number', 'Segment should have start');
-  assert.strictEqual(typeof payload.segments[0].duration, 'number', 'Segment should have duration');
-  assert.strictEqual(typeof payload.segments[0].loudness_max, 'number', 'Segment should have loudness_max');
-  assert.strictEqual(Array.isArray(payload.segments[0].pitches), true, 'Segment should have pitches array');
-  assert.strictEqual(Array.isArray(payload.segments[0].timbre), true, 'Segment should have timbre array');
-  assert.strictEqual(payload.segments[0].pitches.length, 12, 'Pitches should be 12 bins');
-  assert.strictEqual(payload.segments[0].timbre.length, 12, 'Timbre should be 12 bins');
-  assert.strictEqual(counters.token, 1, 'Should exchange token once');
-  assert.strictEqual(counters.upstream, 2, 'Should call Spotify twice (analysis + features)');
+  assert.strictEqual(payload.error.status, 403);
+  assert.match(payload.error.message, /deprecated endpoint.*new and development-mode apps/);
+  assert.strictEqual(payload.segments, undefined);
+  assert.strictEqual(res.headers['Cache-Control'], 'no-store');
+  assert.strictEqual(counters.token, 1);
+  assert.strictEqual(counters.upstream, 1);
+  assert.strictEqual(counters.save || 0, 0);
 });
 
-test('audio-analysis 403 with no audio-features fallback still returns 403', function () {
-  var counters = {};
+test('audio-analysis 403 preserves a specific Spotify error message', function () {
+  var message = 'Audio Analysis access is disabled for this app.';
   var res = callWithSegments([], {
-    counters: counters,
-    requestResponses: [
-      [403, {}],
-      [500, null]  // audio-features fails
-    ]
+    requestResponses: [[403, { error: { status: 403, message: message } }]]
   });
-  assert.strictEqual(res.statusCode, 403, 'Should propagate 403 if audio-features also fails');
+  assert.strictEqual(res.statusCode, 403);
+  assert.strictEqual(helpers.resBody(res).error.message, message);
+});
+
+test('audio-analysis empty 403 responses still explain access restrictions', function () {
+  [null, {}, { error: { message: ' ' } }].forEach(function (data) {
+    var res = callWithSegments([], { requestResponses: [[403, data]] });
+    assert.strictEqual(res.statusCode, 403);
+    assert.match(helpers.resBody(res).error.message, /Spotify denied Audio Analysis access/);
+  });
 });
 
 test('analysis 403 displays the provider reason and keeps the visual fallback available', function () {
@@ -175,10 +160,19 @@ test('analysis 403 displays the provider reason and keeps the visual fallback av
   appWindow.requestAudioAnalysis();
   xhr.status = 403;
   xhr.readyState = 4;
-  xhr.responseText = JSON.stringify({ error: { message: 'Audio Analysis access is disabled for this app.' } });
+  var res = callWithSegments([], { requestResponses: [[403, { error: { status: 403 } }]] });
+  xhr.responseText = res.body;
   xhr.onreadystatechange();
 
-  assert.strictEqual(statusElement.textContent, 'Audio analysis unavailable (Audio Analysis access is disabled for this app.). Winamp is using its built-in visual fallback.');
+  assert.strictEqual(statusElement.textContent, 'Audio analysis unavailable (' + helpers.resBody(res).error.message + '). Winamp is using its built-in visual fallback.');
   assert.strictEqual(statusElement.className, 'message');
   assert.strictEqual(appWindow.getAudioAnalysisBands(), null);
+
+  appWindow.requestAudioAnalysis();
+  appWindow.clearAudioAnalysis();
+  xhr.status = 200;
+  xhr.responseText = JSON.stringify({ segments: [{ start: 0, pitches: [1] }] });
+  xhr.onreadystatechange();
+  assert.strictEqual(appWindow.getAudioAnalysisBands(), null, 'clearing a track must reject its late analysis response');
+  assert.strictEqual(statusElement.className, 'message hidden');
 });

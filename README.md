@@ -34,11 +34,194 @@ An iPad 2 Home Screen web app runs in fullscreen mode, but interactive Spotify O
 
 The pairing code expires after ten minutes and is deleted after it is claimed. The Home Screen app does not need to open Spotify login again unless its session expires.
 
+## Architecture
+
+The app has three separate paths: authorized Spotify playback control, free song-feature lookup for generated visuals, and public SVG badges. Vercel serves static files and runs request-driven Node.js functions; there is no server-side playback polling loop. Spotify streams audio to the active Spotify device, **not to this dashboard**.
+
+### System overview
+
+```mermaid
+flowchart TB
+  subgraph Clients["Clients"]
+    Login["Normal browser<br/>Spotify login and pairing code"]
+    iPad["iPad Home Screen app / Safari<br/>index.html, app.js, ES5 and XHR"]
+    Winamp["Winamp controller<br/>winamp.js and bitmap skin"]
+    Milk["OldMilk<br/>WebGL or Canvas 2D"]
+    Prefs["localStorage<br/>view, EQ, layout and background"]
+    Memory["Browser memory<br/>20 feature profiles and current-track BPM"]
+    GitHub["GitHub README / image proxy"]
+    iPad --> Winamp
+    Winamp -->|"48 generated bands"| Milk
+    iPad --- Prefs
+    Winamp --- Memory
+  end
+  subgraph Vercel["Vercel deployment"]
+    CDN["Static assets / CDN"]
+    Auth["/api/auth/*<br/>OAuth, pairing and logout"]
+    Playback["/api/spotify/*<br/>state, commands and search"]
+    Features["/api/vis-map<br/>validated song features"]
+    Badge["/api/badge/*<br/>public SVG generation"]
+    Helpers["_lib.js and _kv.js<br/>encrypted sessions, HTTP and Redis"]
+  end
+  subgraph Services["External services"]
+    Accounts["Spotify Accounts<br/>authorization and token refresh"]
+    Spotify["Spotify Web API<br/>metadata and playback commands"]
+    Recco["ReccoBeats API<br/>first feature provider"]
+    MB["MusicBrainz API<br/>fallback ISRC-to-recording lookup"]
+    AB["AcousticBrainz API<br/>archived recording descriptors"]
+    Redis[("Upstash Redis<br/>pairing, badges, caches and limits")]
+    Artwork["Spotify image CDN<br/>album artwork"]
+    Audio["Spotify playback service"]
+    Device["Active Spotify device<br/>actual audio playback"]
+  end
+  CDN -->|"HTML, CSS, scripts and skin assets"| iPad
+  Login <-->|"OAuth redirects and pairing code"| Auth
+  iPad <-->|"pairing and HttpOnly session cookie"| Auth
+  iPad <-->|"same-origin XHR"| Playback
+  Winamp <-->|"same-origin XHR, no audio"| Features
+  Auth --> Helpers
+  Playback --> Helpers
+  Features --> Helpers
+  Badge --> Helpers
+  Helpers -->|"OAuth and access-token refresh"| Accounts
+  Helpers -->|"shared state where needed"| Redis
+  Playback <-->|"authorized requests"| Spotify
+  Badge -->|"current or recently played track"| Spotify
+  Features -->|"first"| Recco
+  Features -->|"fallback when ISRC is available"| MB
+  Features -->|"matched MusicBrainz recording ID"| AB
+  Artwork -->|"cover image"| iPad
+  Badge -->|"fetch and embed cover image"| Artwork
+  GitHub -->|"public SVG URL"| Badge
+  Badge -->|"SVG with cache headers"| GitHub
+  Spotify -->|"remote playback commands"| Device
+  Audio -->|"audio stream"| Device
+```
+
+All API calls from the iPad are same-origin. Spotify secrets and refresh-token handling stay inside Vercel; the browser holds an encrypted `HttpOnly` session cookie, not a readable Spotify token. Feature providers receive public recording identifiers only. Local preferences are persistent, but feature profiles and manual BPM overrides are memory-only.
+
+The overview groups routes by responsibility. The optional deprecated Spotify Audio Analysis route is shown separately in the rendering diagram below; it is not part of normal playback or the default feature lookup.
+
+### OAuth and fullscreen pairing
+
+Normal Safari and the Home Screen app may have separate cookie stores. The short-lived Redis pairing record transfers authorization without requiring OAuth inside the fullscreen app.
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant Browser as Normal browser
+  participant Auth as Vercel auth functions
+  participant Accounts as Spotify Accounts
+  participant API as Spotify Web API
+  participant Redis as Upstash Redis
+  participant iPad as Home Screen app
+  participant Playback as Vercel playback function
+  User->>Browser: Select Login to Spotify
+  Browser->>Auth: GET /api/auth/login
+  Auth-->>Browser: Set OAuth state cookie and redirect
+  Browser->>Accounts: Authorize requested scopes
+  Accounts-->>Browser: Redirect with authorization code and state
+  Browser->>Auth: GET /api/auth/callback
+  Auth->>Auth: Validate OAuth state
+  Auth->>Accounts: Exchange authorization code
+  Accounts-->>Auth: Access token and refresh token
+  Auth->>API: GET /v1/me
+  API-->>Auth: Account ID when available
+  Auth->>Redis: SET pair code and authorization record, TTL 10 minutes
+  Auth-->>Browser: Display pairing code
+  User->>iPad: Enter the displayed code
+  iPad->>Auth: POST /api/auth/pair
+  Auth->>Redis: GET pairing record, then DEL claimed code
+  Auth->>Auth: Encrypt session with deployment secret
+  opt An account badge already exists
+    Auth->>Redis: Refresh existing badge authorization
+  end
+  Auth-->>iPad: Set Secure HttpOnly session cookie
+  iPad->>Playback: GET /api/spotify/currently-playing with cookie
+  Playback->>Playback: Decrypt session
+  Playback->>Accounts: Refresh access token
+  Accounts-->>Playback: Access token
+  Playback->>API: GET /v1/me/player/currently-playing
+  API-->>Playback: Track, progress, playback state and ISRC
+  Playback-->>iPad: JSON playback state
+  Note over iPad,Playback: Further checks are initiated by the visible app
+  Note over Playback,Redis: Normal playback polling does not access Redis
+```
+
+Disconnect clears the app's session cookie; revoking authorization in Spotify is a separate action. Old Redis-backed sessions are migrated once, as described in [Redis usage](#redis-usage).
+
+### Prioritized song-feature lookup
+
+Winamp requests features only while active. A missing ISRC does not prevent ReccoBeats lookup, but it prevents the MusicBrainz/AcousticBrainz fallback.
+
+```mermaid
+flowchart TD
+  Track["Current Spotify track<br/>ID, optional ISRC and duration"] --> BrowserCache{"Matching profile<br/>in browser memory?"}
+  BrowserCache -->|"yes"| Profile["Validated provider profile"]
+  BrowserCache -->|"no"| Route["GET /api/vis-map<br/>validate request and paired session"]
+  Route --> ReccoCache{"ReccoBeats Redis cache"}
+  ReccoCache -->|"positive hit"| Profile
+  ReccoCache -->|"cached miss"| Fallback{"ISRC available?"}
+  ReccoCache -->|"uncached"| Gate{"Shared cooldown and<br/>lookup rate limit allow access?"}
+  Gate -->|"yes"| Lookup["ReccoBeats: GET /v1/track?ids=SpotifyID<br/>then GET /v1/track/ReccoID/audio-features"]
+  Gate -->|"busy or cooling down"| Fallback
+  Lookup --> ReccoValid{"Exact recording match<br/>and valid tempo/features?"}
+  ReccoValid -->|"yes"| Normalize["Normalize tempo, energy,<br/>danceability, loudness and key"]
+  Normalize --> SaveRecco["Cache ReccoBeats profile<br/>7 days"]
+  SaveRecco --> Profile
+  ReccoValid -->|"missing, invalid or unavailable"| Fallback
+  Fallback -->|"yes"| ArchiveCache{"AcousticBrainz Redis cache"}
+  Fallback -->|"no"| Error["Explicit unavailable/error response"]
+  ArchiveCache -->|"positive hit"| Profile
+  ArchiveCache -->|"cached miss"| Error
+  ArchiveCache -->|"uncached"| MusicBrainz["Shared rate limit, then MusicBrainz<br/>GET /ws/2/isrc/ISRC?fmt=json"]
+  MusicBrainz --> Match{"One recording matches<br/>the track duration?"}
+  Match -->|"yes"| Archive["AcousticBrainz<br/>GET /api/v1/low-level?recording_ids=MBID"]
+  Match -->|"no or request fails"| Error
+  Archive --> ArchiveValid{"Archive duration and<br/>features valid?"}
+  ArchiveValid -->|"yes"| SaveArchive["Normalize and cache archive profile<br/>7 days"]
+  SaveArchive --> Profile
+  ArchiveValid -->|"no or request fails"| Error
+  ReccoCache -->|"cache unavailable"| Error
+  Profile --> Visuals["Generated visual bands<br/>source label identifies provider"]
+  Error --> Generated["Generated track-ID profile<br/>optional temporary manual BPM"]
+  Generated --> Visuals
+```
+
+Confirmed misses are cached for one hour; transient outages are not stored as missing songs. ReccoBeats `Retry-After` establishes a shared cooldown, and a final HTTP 429/503 permits one delayed browser retry for the same active track. Rate/storage failures prevent uncontrolled upstream requests. Recording durations must agree within five seconds; ambiguous matches are rejected. An explicit manual BPM overrides either provider's tempo until the track changes or the page reloads.
+
+### Browser rendering and the optional legacy bridge
+
+The regular dashboard, minimalist view and Winamp controller all consume the same playback state from `app.js`. Winamp owns the render loop; the bridge does not create a second animation loop.
+
+```mermaid
+flowchart LR
+  State["app.js playback state<br/>track, progress, duration and pause state"] --> UI["Regular / minimalist dashboard"]
+  State --> Clock["Winamp playback clock<br/>interpolates position while playing"]
+  State --> Clear["Clear stale legacy analysis<br/>on track change or no active track"]
+  Features["ReccoBeats or AcousticBrainz<br/>normalized track profile"] --> Profile["Current visual profile"]
+  Seed["Track-ID generated fallback"] --> Profile
+  BPM["Optional current-track BPM<br/>memory only, no per-song storage"] -->|"override tempo"| Profile
+  Profile --> Spectrum["Deterministic spectrum generator<br/>profile, playback time, duration and EQ"]
+  Clock --> Spectrum
+  EQ["Winamp EQ and preamp<br/>visual weighting only"] --> Spectrum
+  Spectrum --> Main["Main analyzer / oscilloscope<br/>Canvas 2D"]
+  Spectrum --> Bands["48 generated bands"]
+  Bands --> Milk["OldMilk setBands and render<br/>WebGL, or Canvas 2D fallback"]
+  Legacy["Optional /api/spotify/audio-analysis<br/>deprecated, eligible apps only"] -.-> Engine["audio-analysis-engine.js<br/>analysis-derived bands and clock"]
+  Engine -.->|"when explicitly loaded for this track"| Main
+  Engine -.->|"when explicitly loaded for this track"| Milk
+  State -.->|"playback lifecycle signals"| Bridge["winamp-vis-renderer.js<br/>compatibility hooks, no separate loop"]
+  Clear -.-> Engine
+```
+
+The default path never automatically requests Spotify Audio Analysis. OldMilk receives generated, descriptor-shaped bands, **not captured audio, a live FFT, or accurate beat timestamps**. Animation follows play/pause, seek and track duration; rendering stops while Winamp or the page is hidden. EQ and manual tempo affect visuals only, not Spotify's sound. See [Free song-data alternatives for OldMilk](#free-song-data-alternatives-for-oldmilk) for provider limitations and policy considerations.
+
 ## Adaptive playback updates
 
 The iPad starts the currently-playing request; Vercel does not independently poll Spotify on a timer. Vercel is needed because it holds the Spotify Client Secret, refreshes access tokens, and performs the authorized Spotify request on behalf of the browser.
 
-Playback polling does not use Redis at all. The paired session (the Spotify refresh token) is stored in an encrypted, `HttpOnly` cookie that only the Vercel Functions can decrypt, so each check is simply iPad → Vercel → Spotify. Redis is only used for the short-lived pairing code, badge records, and rate limits on the login/pairing endpoints (see [Redis usage](#redis-usage)).
+Playback polling does not use Redis at all for current encrypted-cookie sessions. The paired session (the Spotify refresh token) is stored in an encrypted, `HttpOnly` cookie that only the Vercel Functions can decrypt, so each check is simply iPad → Vercel → Spotify. Redis is used for pairing codes, badge records, shared endpoint limits, and Winamp song-feature caches/cooldowns; feature requests are separate from playback polling (see [Redis usage](#redis-usage)).
 
 To reduce Vercel Function invocations, the Home Screen app uses adaptive polling. When nothing is playing or playback is paused, it checks approximately every 60 seconds. During playback it checks approximately every 30 seconds, with a shorter check near the end of a track so the next song can be detected. When the Home Screen app is hidden or backgrounded, polling stops completely and resumes immediately when the page becomes visible again.
 
@@ -227,8 +410,12 @@ Redis (Upstash) is only used where state must be shared between separate browser
 | `pair:<code>` | Spotify login → pairing on the iPad | ~3 per login (SET, GET, DEL) plus 1–2 to refresh an existing badge, expires after 10 minutes |
 | `rate:<bucket>:<ip>` | login, OAuth callback, pairing, badge creation | 1–2 per request on those rare endpoints |
 | `badge:<spotify-user-id>` | creating and rendering a badge | 1 SET on creation, at most 1 GET per badge per 5 minutes |
+| `reccobeats-profile:v1:<track-id>:<isrc>:<duration>` | Winamp feature lookup, including tracks without ISRC | GET on server lookup; SET on a match (7 days) or confirmed miss (1 hour) |
+| `acousticbrainz-profile:v1:<isrc>:<duration>` | fallback after ReccoBeats cannot supply features | GET on fallback; SET on a match (7 days) or confirmed miss (1 hour) |
+| `rate:reccobeats-song-features`, `rate:musicbrainz-song-features` | shared upstream lookup reservations | INCR and, for a new reservation, EXPIRE; 2-second windows |
+| `rate:reccobeats-cooldown` | respecting provider `Retry-After` across tracks and instances | GET before uncached ReccoBeats lookup; SET with expiry when a cooldown is received |
 
-Playback polling, playback commands, and searches use **zero** Redis commands. An always-on iPad therefore no longer consumes a meaningful share of the Upstash free tier (500,000 commands/month); a badge viewed constantly costs at most about 9,000 commands/month.
+Playback polling, playback commands, and searches use **zero** Redis commands after any one-time legacy-session migration. An always-on regular dashboard therefore does not consume Redis commands for polling. Winamp adds the feature-cache and limiter operations above when requesting a track profile; repeat renders use the browser's bounded memory cache. A badge viewed constantly costs approximately 9,000 Redis reads/month at a five-minute cache interval, excluding creation, authorization refresh and migrations.
 
 Sessions created by older versions (a random ID stored in Redis as `session:<id>`) are transparently converted to encrypted cookies on the next request, so existing paired iPads keep working. Existing badges are likewise upgraded on their first render; the old `session:` and `last:` keys expire on their own.
 
@@ -260,10 +447,34 @@ The **Winamp Mode** button opens a Winamp 2.x-style remote control for the same 
 iPad2Spotify is a remote: Spotify plays the audio on another device, and the Spotify Web API only provides playback state and commands, not the audio stream. Winamp Mode is designed around that rather than imitating a local player:
 
 - **Main window** — elapsed time (tap for remaining time), play/pause/stop indicator, a scrolling title marquee, position bar and the transport buttons. Previous/Play/Pause/Next send Spotify commands; Pause toggles like Winamp's, and Stop pauses Spotify because Spotify has no stop. Eject opens the artist/playlist search. Volume, balance, shuffle and repeat are shown but not controllable, since the command API does not include them.
-- **Visualizer** — the analyzer (tap to cycle analyzer, oscilloscope and off) and the Milkdrop window are driven by a deterministic pseudo-spectrum computed from the track ID, tempo-like beat patterns and the playback position. The same moment of a song always looks the same; it animates while playing, freezes when paused, and fades out when nothing is playing. It is not audio-reactive: Spotify's audio is not available to web pages, and Spotify's developer policy does not allow synchronizing its recordings with visuals.
+- **Visualizer** — the analyzer (tap to cycle analyzer, oscilloscope and off) and the Milkdrop window use deterministic generated bands. Free ReccoBeats descriptors supply tempo, key, energy, loudness and danceability first; AcousticBrainz archived descriptors are the fallback. A temporary manual BPM can override the current track's visual tempo. Otherwise, the track ID supplies a repeatable generated profile. It animates while playing, freezes when paused, and fades out when nothing is playing. These bands are not a measured live spectrum, and a BPM grid does not identify the recording's actual beat offsets or tempo changes.
 - **Equalizer** — ten bands plus preamp, ON, AUTO (a deterministic preset per track) and PRESETS (Winamp's built-in presets). The EQ shapes the visualizers only; it cannot change Spotify's sound. Settings are saved on the device.
 - **Playlist** — the tracks seen during this session, newest last, with the current track highlighted. It is a history, not Spotify's queue.
 - **Milkdrop** — toggle with the clutter bar's **V** button or the window's close button. It uses WebGL when available and a 2D canvas otherwise, rendering at about 30 fps while playing and not at all while paused or hidden.
+
+**Audio Analysis unavailable (HTTP 403):** The optional legacy [Audio Analysis endpoint](https://developer.spotify.com/documentation/web-api/reference/get-audio-analysis) is deprecated. Spotify [restricted both Audio Analysis and Audio Features on November 27, 2024](https://developer.spotify.com/blog/2024-11-27-changes-to-the-web-api) for new apps and development-mode apps without a pending extension request; existing extended-mode apps already using these endpoints were exempted. Check the app's access mode in the Spotify Developer Dashboard. A status-only 403 is consistent with this restriction but does not identify the exact denial reason. Upgrading the user's subscription, adding playback scopes, or pairing again does not grant endpoint access. The legacy API preserves the 403 and provides an explanation when Spotify omits one, rather than retrying the similarly restricted Audio Features endpoint or returning synthetic data as real analysis.
+
+#### Free song-data alternatives for OldMilk
+
+The default player no longer automatically requests Spotify Audio Analysis. The legacy endpoint and analysis bridge remain available for integrations with eligible access.
+
+| Alternative | What it provides | Limitations |
+| --- | --- | --- |
+| [ReccoBeats](https://reccobeats.com/docs/apis/get-track-audio-features) | Spotify-ID lookup and song-level tempo, energy, loudness, danceability and key | [Free for personal and commercial projects](https://reccobeats.com/docs/documentation/terms-of-service), no API key. Coverage and uptime are not guaranteed; internally configured rate limits |
+| [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) + [AcousticBrainz](https://musicbrainz.org/doc/AcousticBrainz) | Free recording matching by ISRC and public-domain rhythm, tonal and loudness descriptors | No API keys; MusicBrainz API is free for non-commercial use. Archive collection stopped in 2022, so coverage is incomplete |
+| [Essentia](https://essentia.upf.edu/streaming_extractor_music.html) or Web Audio on user-owned audio | Measured features and potentially frame-level spectrum/beat positions | Requires legally obtained audio; this remote cannot access Spotify's audio stream; extra processing/infrastructure |
+| Manual per-song BPM | A known tempo supplied by the user, works for every track without a lookup | User must know the BPM; does not provide a measured spectrum or beat offsets |
+| Local generated profile | No key, network dependency or additional cost; repeatable song-specific visuals | Generated tempo and bands are not musical measurements |
+
+**Implemented: ReccoBeats first → MusicBrainz/AcousticBrainz fallback → temporary manual BPM/generated visuals.** No paid provider, credits or new API keys are used. Redeploy and reload the player to enable the lookup. ReccoBeats maps the Spotify track ID to its own recording ID, then returns audio features. Matching requires the exact Spotify link, matching ISRC when available, and a recording duration within five seconds. It works even when Spotify supplies no ISRC. Missing, invalid or unavailable ReccoBeats data falls back to MusicBrainz ISRC matching and the [AcousticBrainz archive API](https://acousticbrainz.readthedocs.io/api.html). Only public Spotify track IDs, ISRCs and recording IDs are sent to those services, not Spotify credentials, session cookies or user information. No audio is downloaded. Ambiguous matches and recordings whose duration differs by more than five seconds are rejected instead of guessed.
+
+Requests occur only while Winamp is active. Up to 20 profiles are retained in browser memory. Separate Redis caches retain successful provider descriptors for seven days and missing matches for one hour; outages are not cached as missing songs. Shared limiters permit at most one ReccoBeats track lookup (up to two requests) per two seconds and one MusicBrainz request per two seconds across serverless instances. ReccoBeats `Retry-After` also establishes a shared cooldown, during which AcousticBrainz can still serve tracks. Cache or limiter failures do not trigger uncontrolled upstream requests. If both providers fail with a busy/temporarily unavailable response, the browser retries once, respecting `Retry-After`, only while the same song remains active in Winamp. Each upstream request times out after six seconds, keeping the four-request fallback chain within the browser's 30-second timeout before local cache overhead. The route requires a paired session. Provider misses, failures and invalid data retain generated visuals with a visible reason.
+
+For songs without provider data, open the Winamp main menu → **Options → Set visual tempo...** and enter a BPM between 20 and 300. The override applies only to the current track, survives pauses and later provider responses, and only affects visuals. It is never saved to device storage and resets when the track changes, Spotify reports no active track, or the page reloads. **Use automatic visual tempo** clears it immediately. Previously saved BPM overrides are removed from Winamp settings when the player loads them; other settings are preserved.
+
+The Milkdrop window labels its source: **ReccoBeats ... BPM - generated bands**, **AcousticBrainz ... BPM - generated bands** with the primary-provider fallback reason, **Manual ... BPM - generated bands**, or **Generated visuals** with an availability reason. Free descriptors shape the same spectrum generator used by both the analyzer and OldMilk's 48-band `setBands` input, including EQ weighting and track-duration fades. ReccoBeats energy and loudness control visual intensity; loudness in dB is mapped from -60–0 to a bounded 0–1 visual scale, and its danceability is already 0–1. AcousticBrainz average loudness controls amplitude and onset rate controls activity; key affects tonal placement for either provider. AcousticBrainz's [Essentia danceability](https://essentia.upf.edu/reference/streaming_Danceability.html), usually 0 to approximately 3, is scaled and capped to 0–1 for visual weighting; it is not Spotify's danceability metric.
+
+These alternatives do not remove Spotify's separate [Developer Policy](https://developer.spotify.com/policy) restriction on synchronizing sound recordings with visual media. This integration does not capture, download or analyze Spotify audio, and does not claim accurate beat synchronization; review the policy and obtain any required permissions before distributing a synchronized use case.
 
 The windows start in Winamp's default docked layout (Milkdrop beside them in landscape, below in portrait), scaled to fit the screen. Like in Webamp, every window can be dragged by its title bar or frame: windows snap to each other and to the screen edges, dragging the main window brings the windows docked to it along, and the positions are saved on the device.
 
@@ -271,7 +482,7 @@ The button in the main window's top-left corner opens the main menu:
 
 - **Search artist/playlist...** and toggles for the Equalizer, Playlist Editor and Milkdrop windows.
 - **Set background...** — pick a local image to show behind the windows. It is downscaled, stored as a base64 JPEG in `localStorage` on the device and restored next time; **Remove background** clears it. If the image cannot be saved (for example in Private Browsing), it is only used until the page is reloaded.
-- **Options** — time elapsed/remaining, visualization mode, and **Reset window positions**.
+- **Options** — time elapsed/remaining, visualization mode, per-song visual tempo, and **Reset window positions**.
 - **Exit** — leaves Winamp Mode.
 
 Playback controls generally require a Spotify Premium account and an active controllable Spotify device. The dashboard does not play audio itself.
@@ -286,6 +497,8 @@ Playback controls generally require a Spotify Premium account and an active cont
 - `/api/spotify/command` — allowlisted play, pause, next, previous, and play_artist (artist radio) commands
 - `/api/spotify/search-artist` — searches Spotify for artists by name
 - `/api/spotify/search-playlist` — searches Spotify for playlists without using the session KV/Redis helper
+- `/api/spotify/audio-analysis` — optional deprecated analysis proxy for apps with eligible access; not automatically requested by the player
+- `/api/vis-map` — ReccoBeats-first feature lookup, MusicBrainz/AcousticBrainz fallback, and explicit failure reasons for generated/manual visuals
 - `/api/badge/create` — creates or refreshes the account's public badge (`/api/badge/<spotify-user-id>.svg`)
 - `/api/badge/<key>.svg` — returns the public GitHub-compatible SVG card
 

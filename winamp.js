@@ -63,13 +63,6 @@
   var MARQUEE_STEP_MS = 220, FLASH_MS = 1600, STORAGE_KEY = 'ipad2spotify.winamp';
   var BACKGROUND_KEY = 'ipad2spotify.winamp.background', SNAP_DISTANCE = 15, WINDOW_NAMES = ['main', 'eq', 'pl', 'md'];
 
-  // VisMap integration for Milkdrop beat-locked visuals (iOS 9.3.5 ES5)
-  var visMapCache = {};
-  var visMapCacheOrder = [];
-  var visMapCacheMax = 20; // unbounded cache guard
-  var currentVisMap = null;
-  var currentVisMapTrackId = null;
-  var isFetchingVisMap = {};
   var PRESET_NAMES = ['Prismatic Hourglass Tunnel', 'Prismatic Foldwheel', 'Interleaved Ribbons',
     'Radial Spectrum', 'Stellar Wake', 'Resonant Plasma', 'Spiral Vortex'];
 
@@ -112,6 +105,7 @@
       title: item.name || '',
       artist: artist,
       album: (item.album && item.album.name) || '',
+      isrc: item.external_ids && typeof item.external_ids.isrc === 'string' ? item.external_ids.isrc.toUpperCase() : '',
       durationMs: item.duration_ms || 0,
       progressMs: data.progress_ms || 0,
       fetchedAt: fetchedAt
@@ -126,17 +120,36 @@
   }
   // Per-track constants: tempo, tonal balance and Milkdrop preset all follow from the track id,
   // so the same song always produces the same visual character.
-  function trackProfile(trackId) {
+  function trackProfile(trackId, features, source) {
     var seed = hashString(trackId);
-    return {
+    var p = {
       seed: seed,
       bpm: 78 + Math.floor(hash2(seed, 1) * 82),
       bass: 0.55 + 0.45 * hash2(seed, 2),
       bright: 0.3 + 0.6 * hash2(seed, 3),
       busy: hash2(seed, 4),
       preset: Math.floor(hash2(seed, 5) * PRESET_NAMES.length),
-      autoEq: 1 + Math.floor(hash2(seed, 6) * (EQ_PRESETS.length - 1))
+      autoEq: 1 + Math.floor(hash2(seed, 6) * (EQ_PRESETS.length - 1)),
+      energy: 1,
+      key: null,
+      source: 'generated'
     };
+    if (!features || typeof features.bpm !== 'number' || !isFinite(features.bpm) || features.bpm < 20 || features.bpm > 300) return p;
+    p.source = source || 'acousticbrainz';
+    p.bpm = features.bpm;
+    function unit(name) {
+      var v = features[name];
+      return typeof v === 'number' && isFinite(v) && v >= 0 && v <= 1 ? v : null;
+    }
+    var loudness = unit('loudness'), dance = unit('danceability'), energy = unit('energy');
+    if (energy !== null) {
+      p.energy = 0.2 + 0.8 * energy;
+      if (loudness !== null) p.energy *= 0.5 + 0.5 * loudness;
+    } else if (loudness !== null) p.energy = 0.2 + 0.8 * loudness;
+    if (dance !== null) { p.bass = 0.4 + 0.6 * dance; p.busy = dance; }
+    if (typeof features.onset_rate === 'number' && isFinite(features.onset_rate) && features.onset_rate >= 0) p.busy = clamp(features.onset_rate / 10, 0, 1);
+    if (typeof features.key === 'number' && features.key >= 0 && features.key <= 11 && Math.floor(features.key) === features.key) p.key = features.key;
+    return p;
   }
   function sliderToDb(v) { return (clamp(v, 0, 100) - 50) * 12 / 50; }
   function dbToSlider(db) { return clamp(Math.round(50 + db * 50 / 12), 0, 100); }
@@ -157,8 +170,9 @@
     var half = beat * 2, hph = half - Math.floor(half);
     var hat = Math.exp(-hph * 14) * (0.5 + 0.5 * hash2(seed, 200 + Math.floor(half) % 32));
     var fadeIn = clamp(t / 3, 0, 1), fadeOut = durationSec > 0 ? clamp((durationSec - t) / 4, 0, 1) : 1;
-    var env = (0.55 + 0.45 * noise(seed + 3, beat / 32)) * fadeIn * fadeOut;
+    var env = (0.55 + 0.45 * noise(seed + 3, beat / 32)) * fadeIn * fadeOut * profile.energy;
     var melody = 0.15 + 0.6 * noise(seed + 5, beat / 2), tone = 0.6 + 0.4 * noise(seed + 13, beat);
+    if (profile.key !== null) melody = 0.15 + 0.6 * ((melody + profile.key / 12) % 1);
     for (var i = 0; i < n; i++) {
       var f = n > 1 ? i / (n - 1) : 0, inv = 1 - f;
       var base = (0.78 - 0.5 * f) * (0.6 + 0.4 * noise(seed + 11 + i * 7, t * 6));
@@ -390,6 +404,7 @@
       '<div class="wa-drag wa-md-left"></div><div class="wa-drag wa-md-left-bottom"></div>' +
       '<div class="wa-drag wa-md-right"></div><div class="wa-drag wa-md-right-bottom"></div>' +
       '<canvas class="wa-md-canvas"></canvas>' +
+      '<span class="wa-md-info" role="status" aria-live="polite"></span>' +
       '<div class="wa-drag wa-md-bottom"></div>' +
       '<button type="button" class="wa-btn wa-md-close" data-action="toggle-md" aria-label="Close Milkdrop"></button>' +
     '</div>';
@@ -413,6 +428,8 @@
         '<li data-action="vis-analyzer" data-check="vis-analyzer">Spectrum analyzer</li>' +
         '<li data-action="vis-oscilloscope" data-check="vis-oscilloscope">Oscilloscope</li>' +
         '<li data-action="vis-off" data-check="vis-off">Visualization off</li>' +
+        '<li data-action="visual-tempo">Set visual tempo...</li>' +
+        '<li data-action="visual-tempo-auto">Use automatic visual tempo</li>' +
         '<li class="wa-hr"><hr></li>' +
         '<li data-action="reset-layout">Reset window positions</li>' +
       '</ul></li>' +
@@ -446,6 +463,13 @@
       if (saved && saved.open) s.open = { eq: !!saved.open.eq, pl: !!saved.open.pl, md: !!saved.open.md };
       if (saved && /^(analyzer|oscilloscope|off)$/.test(saved.vis)) s.vis = saved.vis;
       if (saved) s.remaining = !!saved.remaining;
+      if (saved && Object.prototype.hasOwnProperty.call(saved, 'tempos')) {
+        delete saved.tempos;
+        try { storage.setItem(STORAGE_KEY, JSON.stringify(saved)); }
+        catch (e) {
+          if (typeof console !== 'undefined' && console.error) console.error('Could not remove saved visual tempo overrides:', e);
+        }
+      }
       if (saved && saved.positions && typeof saved.positions === 'object') {
         s.positions = {};
         for (var n = 0; n < WINDOW_NAMES.length; n++) {
@@ -461,6 +485,10 @@
     var root = opts.root, win = opts.window || window, doc = win.document, storage = opts.storage;
     var settings = loadSettings(storage);
     var state = fromSpotify(null, Date.now()), profile = trackProfile(''), history = [];
+    var featureCache = {}, featureOrder = [], pendingFeatures = {}, featureGeneration = 0;
+    var featureReason = '';
+    var manualBpm = null;
+    var featureMessage = 'Generated visuals';
     var active = false, loopHandle = null, loopIsFrame = false, frame = 0;
     var levels = new Array(VIS_BARS), peaks = new Array(VIS_BARS), milkLevels = new Array(MILK_BINS), wave = new Array(76);
     var lastVisTime = 0, lastClockKey = '', lastMarquee = '', marqueeStart = 0, flash = null, milk = null, milkSize = '', milkInitPending = false;
@@ -474,7 +502,7 @@
       digits: [q('wa-d0'), q('wa-d1'), q('wa-d2'), q('wa-d3')], vis: q('wa-vis'),
       marquee: q('wa-marquee-text'), kbps: q('wa-kbps'), khz: q('wa-khz'), posThumb: q('wa-pos-thumb'),
       eqGraph: q('wa-eq-graph'), plList: q('wa-pl-list'), plRunning: q('wa-pl-running'), plMini: q('wa-pl-minitime'),
-      mdCanvas: q('wa-md-canvas'), menu: q('wa-menu')
+      mdCanvas: q('wa-md-canvas'), mdInfo: q('wa-md-info'), menu: q('wa-menu')
     };
     var fileInput = el.menu.querySelector('input'), menuItems = el.menu.getElementsByTagName('li');
     // Window positions in unscaled Winamp pixels on a stage that covers the whole screen.
@@ -497,12 +525,18 @@
     }
 
     function save() {
-      try { if (storage) storage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) {}
+      try {
+        if (!storage) return false;
+        storage.setItem(STORAGE_KEY, JSON.stringify(settings));
+        return true;
+      } catch (e) { return false; }
     }
     function flashText(text) { flash = { text: text, until: Date.now() + FLASH_MS }; }
 
     // ---- rendering of static-ish parts
     function renderStatus() {
+      el.mdInfo.textContent = state.trackId ? featureMessage : 'Nothing playing';
+      el.mdInfo.title = el.mdInfo.textContent;
       setClass(root, 'wa-playing', state.status === 'playing');
       setClass(root, 'wa-paused', state.status === 'paused');
       setClass(root, 'wa-stopped', state.status === 'stopped');
@@ -672,32 +706,7 @@
         return;
       }
 
-      // VisMap remains a fallback when Spotify analysis is unavailable.
-      var progressMs = Math.round(tSec * 1000);
-      if (currentVisMap && currentVisMap.type === 'bpm_grid' && currentVisMapTrackId === state.trackId) {
-        var interval = currentVisMap.interval_ms;
-        var index = Math.floor(progressMs / interval);
-        if (index >= currentVisMap.frames.length) index = currentVisMap.frames.length - 1;
-        if (index >= 0) {
-          var frame = currentVisMap.frames[index];
-          var bass = frame[1], mid = frame[2], treble = frame[3], isBeat = frame[4];
-          // Expand 4 values to 48 bins: bass→0-15, mid→16-31, treble→32-47, beat injects to low bins
-          for (var b = 0; b < MILK_BINS; b++) {
-            var v = 0;
-            if (b < 16) v = bass;
-            else if (b < 32) v = mid;
-            else v = treble;
-            // Beat impulse on first few bins for kick detection
-            if (isBeat && b < 3) v = Math.min(1, v + 0.6);
-            milkLevels[b] = v;
-          }
-          milk.setBands(milkLevels);
-          milk.render(tSec);
-          return;
-        }
-      }
-
-      // Fallback to deterministic pseudo-spectrum
+      // Independent song features shape generated bands, not measured audio or beat timestamps.
       spectrum(profile, tSec, state.durationMs / 1000, settings.eq, milkLevels);
       milk.setBands(milkLevels);
       milk.render(tSec);
@@ -733,66 +742,99 @@
     }
 
     // ---- state
-    function fetchVisMap(trackId) {
-      if (visMapCache[trackId]) {
-        // Update LRU order
-        var idx = visMapCacheOrder.indexOf(trackId);
-        if (idx >= 0) visMapCacheOrder.splice(idx, 1);
-        visMapCacheOrder.push(trackId);
-        if (currentVisMapTrackId === trackId) {
-          currentVisMap = visMapCache[trackId];
-        }
+    function refreshProfile() {
+      var data = featureCache[state.trackId];
+      profile = trackProfile(state.trackId, data && data.features, data && data.source);
+      featureMessage = profile.source !== 'generated' ? (profile.source === 'reccobeats' ? 'ReccoBeats ' : 'AcousticBrainz ') + profile.bpm.toFixed(1) + ' BPM - generated bands' +
+        (data.fallback_reason ? ' - ' + data.fallback_reason : '') :
+        'Generated visuals' + (featureReason ? ' - ' + featureReason : '');
+      if (manualBpm !== null) {
+        profile.bpm = manualBpm;
+        featureMessage = 'Manual ' + profile.bpm.toFixed(1) + ' BPM - generated bands';
+      }
+      if (milk) milk.loadPreset(PRESET_NAMES[profile.preset]);
+      renderStatus();
+    }
+    function useFeatures(trackId, data) {
+      if (state.trackId !== trackId || state.isrc !== data.isrc) return;
+      featureReason = '';
+      refreshProfile();
+    }
+    function fetchVisMap(trackId, retried) {
+      if (featureCache[trackId] && featureCache[trackId].isrc === state.isrc) { useFeatures(trackId, featureCache[trackId]); return; }
+      if (state.isrc && !/^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(state.isrc)) {
+        featureReason = 'invalid ISRC; set visual tempo in Options';
+        refreshProfile();
         return;
       }
-      if (isFetchingVisMap[trackId]) return;
-      isFetchingVisMap[trackId] = true;
-      var xhr = new XMLHttpRequest();
-      xhr.open('GET', '/api/vis-map?track_id=' + encodeURIComponent(trackId), true);
-      xhr.timeout = 5000;
+      var isrc = state.isrc, lookupKey = trackId + '|' + isrc;
+      if (pendingFeatures[lookupKey]) return;
+      pendingFeatures[lookupKey] = true;
+      var generation = featureGeneration;
+      var xhr = new win.XMLHttpRequest(), finished = false;
+      function finish(data, error) {
+        if (finished) return;
+        finished = true;
+        if (generation !== featureGeneration) return;
+        delete pendingFeatures[lookupKey];
+        if (state.trackId === trackId && state.isrc !== isrc) return;
+        if (data && data.type === 'track_profile' && (data.source === 'acousticbrainz' || data.source === 'reccobeats') &&
+            data.track_id === trackId && data.isrc === isrc && trackProfile(trackId, data.features, data.source).source === data.source) {
+          var previous = featureOrder.indexOf(trackId);
+          if (previous >= 0) featureOrder.splice(previous, 1);
+          if (featureOrder.length >= 20) delete featureCache[featureOrder.shift()];
+          featureCache[trackId] = data;
+          featureOrder.push(trackId);
+          useFeatures(trackId, data);
+        } else if (state.trackId === trackId) {
+          featureReason = error || 'invalid song features';
+          refreshProfile();
+        }
+      }
+      xhr.open('GET', '/api/vis-map?track_id=' + encodeURIComponent(trackId) + '&isrc=' + encodeURIComponent(isrc) +
+        '&duration_ms=' + encodeURIComponent(state.durationMs), true);
+      xhr.timeout = 30000;
       xhr.onload = function() {
-        isFetchingVisMap[trackId] = false;
-        if (xhr.status === 200) {
-          try {
-            var data = JSON.parse(xhr.responseText);
-            if (data.type === 'bpm_grid' && data.frames && data.frames.length > 0) {
-              // Enforce cache size limit
-              if (visMapCacheOrder.length >= visMapCacheMax) {
-                var oldest = visMapCacheOrder.shift();
-                delete visMapCache[oldest];
-              }
-              visMapCache[trackId] = data;
-              visMapCacheOrder.push(trackId);
-              // Only apply if this is still the current track
-              if (currentVisMapTrackId === trackId) {
-                currentVisMap = data;
-              }
-            }
-          } catch (e) {
-            console.error('Failed to parse VisMap JSON:', e);
+        if (finished || generation !== featureGeneration) return;
+        var data;
+        try { data = JSON.parse(xhr.responseText); }
+        catch (e) { finish(null, 'invalid song-feature response'); return; }
+        if (xhr.status === 200) finish(data);
+        else {
+          finish(null, data && typeof data.error === 'string' ? data.error : 'song features unavailable (HTTP ' + xhr.status + ')');
+          if (!retried && (xhr.status === 429 || xhr.status === 503)) {
+            var retryAfter = xhr.getResponseHeader && xhr.getResponseHeader('Retry-After');
+            var wait = Number(retryAfter);
+            if (retryAfter && !isFinite(wait)) wait = (Date.parse(retryAfter) - Date.now()) / 1000;
+            var delay = isFinite(wait) ? Math.max(2100, wait * 1000) : 2100;
+            if (delay > 2147483647) return;
+            win.setTimeout(function () {
+              if (active && generation === featureGeneration && state.trackId === trackId && state.isrc === isrc) fetchVisMap(trackId, true);
+            }, delay);
           }
         }
       };
-      xhr.onerror = function() {
-        isFetchingVisMap[trackId] = false;
-      };
-      xhr.ontimeout = function() {
-        isFetchingVisMap[trackId] = false;
-      };
+      xhr.onerror = function() { finish(null, 'song-feature network error'); };
+      xhr.ontimeout = function() { finish(null, 'song-feature request timed out'); };
       xhr.send();
     }
     function setState(next) {
-      var changed = next.trackId !== state.trackId;
+      if (next.trackId !== state.trackId) manualBpm = null;
+      var changed = next.trackId !== state.trackId || next.isrc !== state.isrc;
       state = next;
+      if (changed && !next.trackId) {
+        featureGeneration++;
+        featureCache = {}; featureOrder = []; pendingFeatures = {};
+        profile = trackProfile('');
+      }
       if (changed && next.trackId) {
-        profile = trackProfile(next.trackId);
+        if (featureCache[next.trackId] && featureCache[next.trackId].isrc !== next.isrc) delete featureCache[next.trackId];
+        featureReason = 'loading free song features';
+        refreshProfile();
         for (var k = 0; k < VIS_BARS; k++) peaks[k] = 0;
         if (milk) milk.loadPreset(PRESET_NAMES[profile.preset]);
         if (settings.eq.auto) applyPreset(profile.autoEq, false);
-        // Clear map for previous track and reset current reference
-        currentVisMapTrackId = next.trackId;
-        currentVisMap = null;
-        // Cancel any pending fetch for previous track is implicit via guard
-        fetchVisMap(next.trackId);
+        if (active) fetchVisMap(next.trackId);
         var last = history[history.length - 1];
         if (!last || last.trackId !== next.trackId) {
           history.push({ trackId: next.trackId, artist: next.artist, title: next.title, durationMs: next.durationMs });
@@ -816,7 +858,7 @@
       if (state.status === 'stopped') return;
       var now = Date.now();
       setState({ status: status, trackId: state.trackId, title: state.title, artist: state.artist, album: state.album,
-        durationMs: state.durationMs, progressMs: positionMs(state, now), fetchedAt: now });
+        isrc: state.isrc, durationMs: state.durationMs, progressMs: positionMs(state, now), fetchedAt: now });
     }
 
     // ---- input
@@ -871,6 +913,18 @@
         case 'vis-analyzer': case 'vis-oscilloscope': case 'vis-off':
           settings.vis = action.substring(4); save(); renderStatus();
           if (visCtx) visCtx.drawImage(visBg, 0, 0);
+          break;
+        case 'visual-tempo': case 'visual-tempo-auto':
+          if (!state.trackId) { flashText('Play a song before setting visual tempo'); break; }
+          var bpm = null;
+          if (action === 'visual-tempo') {
+            var input = win.prompt('Visual tempo in BPM (20-300). This changes generated visuals only.', profile.bpm.toFixed(1));
+            if (input === null) break;
+            bpm = Number(input);
+            if (!isFinite(bpm) || bpm < 20 || bpm > 300) { flashText('Enter a BPM between 20 and 300'); break; }
+          }
+          manualBpm = bpm;
+          refreshProfile();
           break;
         case 'reset-layout': settings.positions = null; save(); layout(); break;
         case 'clear-background':
@@ -1091,6 +1145,7 @@
         setClass(root, 'hidden', false);
         layout();
         if (settings.open.md) scheduleMilkInit();
+        if (state.trackId) fetchVisMap(state.trackId);
         lastClockKey = ''; lastMarquee = '';
         schedule();
       },
